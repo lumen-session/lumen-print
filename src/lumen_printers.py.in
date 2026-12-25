@@ -32,6 +32,7 @@ Option = namedtuple("Option", "key label choices current")              # choice
 ASK_LIMIT = 8           # seconds a printer has to answer a question
 DESCRIBE_LIMIT = 20     # and to say all it can do, when it is added
 DEEP_LIMIT = 15         # the deep search
+HEALTH_LIMIT = 6        # to say how it is, which is asked again and again
 
 # the device addresses CUPS may be given; others (file:, beh:...) are not a printer's
 SCHEMES = ("ipp", "ipps", "dnssd", "socket", "lpd", "usb", "hp", "http", "https", "smb", "serial", "parallel")
@@ -297,18 +298,24 @@ def _existing(connection, name):
     return queue
 
 
-# RFC 8011's and CUPS's printer-state-reasons that matter to a person, the worst first
+# RFC 8011's and CUPS's printer-state-reasons that matter to a person, the worst first, and what they come to: see
+# condition()
 _REASONS = (
-    ("media-jam", N_("Paper jam")), ("media-empty", N_("Out of paper")), ("media-needed", N_("It needs other paper")),
-    ("cover-open", N_("The cover is open")), ("door-open", N_("A door is open")),
-    ("interlock-open", N_("A door is open")),
-    ("input-tray-missing", N_("The paper tray is missing")), ("output-tray-missing", N_("The output tray is missing")),
-    ("output-area-full", N_("The output tray is full")), ("toner-empty", N_("Out of toner")),
-    ("marker-supply-empty", N_("Out of ink or toner")), ("marker-waste-full", N_("The waste ink box is full")),
-    ("offline", N_("Off or not answering")), ("shutdown", N_("Off or not answering")),
-    ("timed-out", N_("Off or not answering")), ("connecting-to-device", N_("Connecting to the printer")),
-    ("cups-missing-filter", N_("A part of its driver is missing")),
-    ("cups-insecure-filter", N_("CUPS does not trust its driver")), ("spool-area-full", N_("Its memory is full")))
+    ("media-jam", N_("Paper jam"), "paper"), ("media-empty", N_("Out of paper"), "paper"),
+    ("media-needed", N_("It needs other paper"), "paper"),
+    ("cover-open", N_("The cover is open"), "cover"), ("door-open", N_("A door is open"), "cover"),
+    ("interlock-open", N_("A door is open"), "cover"),
+    ("input-tray-missing", N_("The paper tray is missing"), "paper"),
+    ("output-tray-missing", N_("The output tray is missing"), "paper"),
+    ("output-area-full", N_("The output tray is full"), "paper"), ("toner-empty", N_("Out of toner"), "ink"),
+    ("marker-supply-empty", N_("Out of ink or toner"), "ink"),
+    ("marker-waste-full", N_("The waste ink box is full"), "ink"),
+    ("offline", N_("Off or not answering"), "off"), ("shutdown", N_("Off or not answering"), "off"),
+    ("timed-out", N_("Off or not answering"), "off"),
+    ("connecting-to-device", N_("Connecting to the printer"), None),
+    ("cups-missing-filter", N_("A part of its driver is missing"), "fault"),
+    ("cups-insecure-filter", N_("CUPS does not trust its driver"), "fault"),
+    ("spool-area-full", N_("Its memory is full"), "fault"))
 # these do not stop it
 _WARNINGS = (
     ("media-low", N_("Little paper left")), ("toner-low", N_("Little toner left")),
@@ -342,23 +349,48 @@ def _silent():
 
 
 def _known(reasons, table):
+    """The first line of table that reasons have, or None."""
     bare = {re.sub(r"-(error|warning|report)$", "", r) for r in reasons}
-    return next((_(text) for key, text in table if key in bare), None)
+    return next((line for line in table if line[0] in bare), None)
+
+
+def _how(printer):
+    """(condition, text) of a printer."""
+    problem, warning = _known(printer.reasons, _REASONS), _known(printer.reasons, _WARNINGS)
+    if printer.state == "stopped":
+        return "fault", "%s. %s" % (_("Stopped"), _(problem[1])) if problem else _("Stopped")
+    usual = "printing" if printer.state == "printing" else "ready"
+    if printer.state == "printing" and printer.message.startswith(_silent()):
+        return "off", _("Off or not answering")
+    if problem:
+        return problem[2] or usual, _(problem[1])
+    if not printer.accepting:
+        return "fault", _("It does not accept jobs")
+    state = _("Printing") if printer.state == "printing" else _("Ready")
+    return usual, "%s. %s" % (state, _(warning[1])) if warning else state
 
 
 def state_text(printer):
     """How the printer is, in a few plain words."""
-    problem, warning = _known(printer.reasons, _REASONS), _known(printer.reasons, _WARNINGS)
-    if printer.state == "stopped":
-        return "%s. %s" % (_("Stopped"), problem) if problem else _("Stopped")
-    if printer.state == "printing" and printer.message.startswith(_silent()):
-        return _("Off or not answering")
-    if problem:
-        return problem
-    if not printer.accepting:
-        return _("It does not accept jobs")
-    state = _("Printing") if printer.state == "printing" else _("Ready")
-    return "%s. %s" % (state, warning) if warning else state
+    return _how(printer)[1]
+
+
+def condition(printer):
+    """How it is in one word, for a drawing or a colour: ready, printing, off, fault, or what it needs somebody for:
+    paper, ink, cover."""
+    return _how(printer)[0]
+
+
+def link(printer):
+    """How this computer reaches it: usb, wifi, network, or None if its address does not say. Wi-Fi is what the model's
+    name tells, as makers do: DCP-T510W, HL-L2350DW."""
+    uri = unquote(printer.uri).lower()
+    # ipp-usb gives those of USB an address of the network
+    if uri.startswith(("usb:", "hp:/usb")) or "(usb)" in uri or re.match(r"ipps?://localhost:6\d{4}/", uri):
+        return "usb"
+    if not uri.startswith(("ipp:", "ipps:", "dnssd:", "socket:", "lpd:", "http:", "https:", "smb:", "hp:/net")):
+        return None
+    return "wifi" if re.search(r"\d[a-z]{0,3}w\b|wi-?fi|wireless", printer.model, re.I) else "network"
 
 
 # ---- Finding printers
@@ -464,6 +496,11 @@ def _device_id(text):
     return model if model.lower().startswith(maker.lower()) else "%s %s" % (maker, model)
 
 
+def _plain(uri):
+    """A DNS-SD address as any program can use it, not only CUPS."""
+    return re.sub(r"^dnssd://([^/?]+\._(ipps?)\._tcp\.[^/?]+)/?(\?.*)?$", r"\2://\1/", uri)
+
+
 def discover_all():
     """Every printer CUPS can find, old ones too, that is not set up. An administrator's: it asks for the password."""
     out = _admin(["lpinfo"] + _where() + ["--timeout", str(DEEP_LIMIT), "-l", "-v"])
@@ -477,8 +514,7 @@ def discover_all():
     known, found = _set_up(), []
     for d in devices:
         uri = d["uri"].removeprefix("driverless:")
-        # CUPS's own way to say it: any program can use the plain one
-        uri = re.sub(r"^dnssd://([^/?]+\._(ipps?)\._tcp\.[^/?]+)/?(\?.*)?$", r"\2://\1/", uri)
+        uri = _plain(uri)
         driverless = uri.startswith(("ipp:", "ipps:"))
         try:
             keys = _keys(_checked_uri(uri)) | _keys(d["uri"])
@@ -507,9 +543,26 @@ GROUP operation-attributes-tag
 ATTR charset attributes-charset utf-8
 ATTR naturalLanguage attributes-natural-language en
 ATTR uri printer-uri $uri
-ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-and-model,document-format-supported,printer-uuid,media-ready
+ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-and-model,document-format-supported,printer-uuid,media-ready,printer-state-reasons
 }
 """
+
+
+def _reply(uri, version, limit):
+    """What came back from the printer at an IPP address, as ipptool says it; None if nothing did in time."""
+    _status, out, _err = _run(["ipptool", "-T", str(int(limit) + 1), "-V", version, "-X", uri, "/dev/stdin"], limit,
+                              _QUESTION)
+    try:
+        answer = plistlib.loads(out.encode())["Tests"][0]
+        return answer if answer["StatusCode"] else None
+    except (ExpatError, ValueError, KeyError, IndexError, TypeError):
+        return None                         # cut short, or not an answer
+
+
+def _said(answer):
+    """{attribute: value} of a reply. A text that says its language comes as {"language", "string"}."""
+    return {k: v.get("string", "") if isinstance(v, dict) else v
+            for group in answer["ResponseAttributes"] for k, v in group.items()}
 
 
 def _ask(uri, limit=None):
@@ -520,18 +573,34 @@ def _ask(uri, limit=None):
         left = end - time.monotonic()
         if left <= 0:
             break
-        _status, out, _err = _run(["ipptool", "-T", str(int(left) + 1), "-V", version, "-X", uri, "/dev/stdin"], left,
-                                  _QUESTION)
+        answer = _reply(uri, version, left)
         try:
-            answer = plistlib.loads(out.encode())["Tests"][0]
-            if answer["StatusCode"].startswith("successful"):
-                # a text that says its language comes as {"language", "string"}
-                said = {k: v.get("string", "") if isinstance(v, dict) else v
-                        for group in answer["ResponseAttributes"] for k, v in group.items()}
-                return {**said, "printer-uri": answer["RequestAttributes"][0]["printer-uri"]}
-        except (ExpatError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-            continue                        # cut short, or not an answer
+            if answer and answer["StatusCode"].startswith("successful"):
+                return {**_said(answer), "printer-uri": answer["RequestAttributes"][0]["printer-uri"]}
+        except (KeyError, IndexError, TypeError, AttributeError):
+            continue
     return None
+
+
+def health(printer):
+    """What a printer says of itself now, as state reasons: CUPS knows only how it was the last time it printed.
+    ["offline"] if it does not answer, None if it is not to be asked: only driverless ones can say it, and one that
+    prints is left alone, as some take one connection at a time. It only reads."""
+    uri = _plain(printer.uri)
+    if printer.state != "idle" or not printer.accepting or not uri.startswith(("ipp:", "ipps:")):
+        return None
+    end = time.monotonic() + HEALTH_LIMIT
+    try:
+        for version in ("2.0", "1.1"):
+            left = end - time.monotonic()
+            answer = _reply(_checked_uri(uri), version, left) if left > 0 else None
+            if answer:
+                with contextlib.suppress(KeyError, TypeError, AttributeError):
+                    return [_clean(r) for r in _all(_said(answer), "printer-state-reasons") if r != "none"]
+                return []
+    except PrintError:
+        return None
+    return ["offline"]
 
 
 def _all(attributes, name):
@@ -783,6 +852,7 @@ _CHOICES = {
                   "DuplexTumble": N_("Both sides, turned on the short edge")},
     "Quality": {"Draft": N_("Draft"), "Normal": N_("Normal"), "High": N_("High")},
     "Paper": {"Letter": N_("Letter"), "Legal": N_("Legal"), "Executive": N_("Executive"), "Tabloid": N_("Tabloid"),
+              "Oficio": N_("Oficio"), "FanFoldGermanLegal": N_("Folio"),
               "Env10": N_("Envelope No. 10"), "EnvDL": N_("Envelope DL"), "EnvC5": N_("Envelope C5"),
               "EnvC6": N_("Envelope C6"), "EnvMonarch": N_("Envelope Monarch")},
     "Paper type": {"Auto": N_("Automatic"), "Stationery": N_("Plain paper"), "Plain": N_("Plain paper"),
@@ -819,6 +889,13 @@ def _choice_label(option, value, text):
     return _clean(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value))
 
 
+def _paper_place(value):
+    """Where a paper goes among the others: the common ones first, then envelopes, and all without margins last."""
+    base, dot, _kind = value.partition(".Borderless")
+    common = ("Letter", "A4", "Legal", "Oficio", "FanFoldGermanLegal", "A5", "A6", "Executive")
+    return bool(dot), base.startswith("Env"), common.index(base) if base in common else len(common)
+
+
 def _ppd_options(connection, name):
     """[(option, its key, [(value, label)], the default)] of what the printer offers."""
     try:
@@ -838,6 +915,8 @@ def _ppd_options(connection, name):
             # what lpoptions could not keep as it is, is not offered
             choices = [(c["choice"], _choice_label(option, c["choice"], c.get("text", ""))) for c in o.choices
                        if re.fullmatch(r"[A-Za-z0-9][\w.+-]*", c["choice"], re.A) and c["choice"] != "Custom"]
+            if option == "Paper":
+                choices.sort(key=lambda c: _paper_place(c[0]))
             labels = [label for _value, label in choices]
             choices = [(v, "%s (%s)" % (label, v) if labels.count(label) > 1 else label) for v, label in choices]
             if len(choices) > 1:

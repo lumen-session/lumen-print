@@ -462,6 +462,32 @@ sys.exit(%d)
             with self.subTest(wrong[:20]):
                 self.says("not an address", lp.probe, wrong)
 
+    def test_how_a_printer_is_by_asking_it(self):
+        p = IDLE._replace(uri=JET)
+        self.assertEqual(lp.health(p), [])
+        self.assertEqual(lp.health(p._replace(uri=JET.replace("/ipp/print", "/nothing"))), [])      # it answers, all the same
+        self.assertEqual(lp.health(p._replace(uri="ipp://127.0.0.1:%d/ipp/print" % closed_port())), ["offline"])
+        with mock.patch.object(lp, "_run") as run:      # one that prints is left alone, and the rest cannot be asked
+            for other in (p._replace(state="printing"), p._replace(state="stopped"), p._replace(accepting=False),
+                          p._replace(uri="socket://127.0.0.1:9100"), p._replace(uri="usb://Acme/Jet"),
+                          p._replace(uri="ipp://a b/")):
+                self.assertIsNone(lp.health(other), other)
+            run.assert_not_called()
+        said = dict(StatusCode="successful-ok", RequestAttributes=[{"printer-uri": JET}], ResponseAttributes=[
+            {"printer-state-reasons": ["media-empty-error", "marker-supply-low\nwarning"]}])
+        with mock.patch.object(lp, "_run", return_value=(0, plistlib.dumps({"Tests": [said]}).decode(), "")) as run:
+            self.assertEqual(lp.health(p._replace(uri="dnssd://Jet._ipp._tcp.local/?uuid=1")),
+                             ["media-empty-error", "marker-supply-low warning"])
+            self.assertIn("ipp://Jet._ipp._tcp.local/", run.call_args[0][0])
+        with mock.patch.object(lp, "_tool", return_value=None):
+            self.assertIsNone(lp.health(p))
+
+    def test_a_silent_one_does_not_keep_it_waiting(self):
+        with socket.create_server(("127.0.0.1", 0)) as mute, mock.patch.object(lp, "HEALTH_LIMIT", 1):
+            begun = time.monotonic()
+            self.assertEqual(lp.health(IDLE._replace(uri="ipp://127.0.0.1:%d/" % mute.getsockname()[1])), ["offline"])
+            self.assertLess(time.monotonic() - begun, 3)
+
     def test_drivers(self):
         got = lp.drivers("  GENERIC pcl ")
         self.assertTrue(got)
@@ -648,6 +674,37 @@ class Words(unittest.TestCase):
                 ("idle", [], "", False, "It does not accept jobs")):
             p = IDLE._replace(state=state, reasons=reasons, message=message, accepting=accepting)
             self.assertEqual(lp.state_text(p), text, p)
+
+    def test_the_condition_goes_with_the_words(self):
+        for state, reasons, message, accepting, word in (
+                ("idle", [], "", True, "ready"), ("printing", [], "", True, "printing"),
+                ("idle", ["marker-supply-low-warning"], "", True, "ready"),
+                ("idle", ["media-empty-error"], "", True, "paper"), ("printing", ["media-jam"], "", True, "paper"),
+                ("printing", ["marker-supply-empty"], "", True, "ink"), ("idle", ["door-open"], "", True, "cover"),
+                ("idle", ["offline"], "", True, "off"),
+                ("printing", [], "The printer is not responding.", True, "off"),
+                ("printing", ["connecting-to-device"], "", True, "printing"),
+                ("idle", ["connecting-to-device"], "", True, "ready"),
+                ("printing", ["cups-missing-filter"], "", True, "fault"),
+                ("stopped", ["media-empty"], "", True, "fault"), ("idle", [], "", False, "fault")):
+            p = IDLE._replace(state=state, reasons=reasons, message=message, accepting=accepting)
+            self.assertEqual(lp.condition(p), word, p)
+
+    def test_how_it_is_reached(self):
+        for uri, model, how in (("ipp://Brother%20DCP-T510W._ipp._tcp.local/", "Brother DCP-T510W", "wifi"),
+                                ("ipp://10.0.0.9/ipp/print", "HP LaserJet MFP M479fdw", "wifi"),
+                                ("socket://10.0.0.9", "HP LaserJet 1020", "network"),
+                                ("ipp://10.0.0.9/", "Kyocera TASKalfa 3252ci", "network"),
+                                ("usb://Brother/DCP-T510W", "Brother DCP-T510W", "usb"),
+                                ("ipp://Brother%20DCP-T510W%20%28USB%29._ipp._tcp.local/", "Brother DCP-T510W", "usb"),
+                                ("ipp://localhost:60000/ipp/print", "HP DeskJet 2700w", "usb"),
+                                ("serial:/dev/ttyS0", "Old", None)):
+            self.assertEqual(lp.link(IDLE._replace(uri=uri, model=model)), how, uri)
+
+    def test_the_common_papers_come_first(self):
+        names = ["215x345mm", "A4", "A4.Borderless", "Env10", "Env10.Borderless", "Letter", "Letter.Borderless", "4x6"]
+        self.assertEqual(sorted(names, key=lp._paper_place), [
+            "Letter", "A4", "215x345mm", "4x6", "Env10", "Letter.Borderless", "A4.Borderless", "Env10.Borderless"])
 
     def test_jobs(self):
         for state, reasons, text in (("pending", [], "Waiting"), ("held", ["job-hold-until-specified"], "On hold"),
