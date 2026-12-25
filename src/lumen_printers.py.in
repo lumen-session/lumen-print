@@ -1,0 +1,862 @@
+"""The printers of this computer, through CUPS: which there are, finding and adding others, their options and queue.
+No GTK. Every call may wait, so a window makes them from a thread; all of them raise PrintError, whose text is for the
+user, and Cancelled when the password dialog was closed.
+
+What a printer says of itself (names, addresses, states) comes from the network: it is cleaned before it is shown,
+checked before it is used, and only ever given to a program as one argument of a list."""
+import contextlib, functools, gettext, importlib, ipaddress, os, plistlib, re, shutil, socket, subprocess, tempfile, time
+import unicodedata
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote, unquote, urlsplit
+from xml.parsers.expat import ExpatError
+
+import lumen_distro
+
+try:
+    import cups
+except ImportError:
+    cups = None
+
+_ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
+N_ = lambda text: text
+
+# state: idle printing stopped
+Printer = namedtuple("Printer", "name label model uri state reasons message accepting default")
+Found = namedtuple("Found", "label uri kind model driverless")          # kind: network usb other
+# state: pending held printing stopped; size in bytes; created in seconds since 1970
+Job = namedtuple("Job", "id title printer state reasons size created")
+Option = namedtuple("Option", "key label choices current")              # choices: [(value, label)]
+
+ASK_LIMIT = 8           # seconds a printer has to answer a question
+DESCRIBE_LIMIT = 20     # and to say all it can do, when it is added
+DEEP_LIMIT = 15         # the deep search
+
+# the device addresses CUPS may be given; others (file:, beh:...) are not a printer's
+SCHEMES = ("ipp", "ipps", "dnssd", "socket", "lpd", "usb", "hp", "http", "https", "smb", "serial", "parallel")
+# what a printer must take one of to be used without a driver
+DRIVERLESS = ("image/urf", "image/pwg-raster", "application/pdf")
+
+
+class PrintError(Exception):
+    """str() is what to show the user."""
+
+
+class Cancelled(PrintError):
+    """The password dialog was closed: nothing was done."""
+
+
+# ---- Text and names
+
+def _clean(text, limit=120):
+    """text in one line, without control or direction characters, and not endless."""
+    text = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in str(text or ""))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _queue_name(label, taken):
+    """A name CUPS and any program takes, made from label, that none of taken has (CUPS ignores case)."""
+    plain = unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode()
+    base = re.sub(r"[^A-Za-z0-9]+", "_", plain).strip("_")[:60].strip("_") or "Printer"
+    taken, name, n = {t.lower() for t in taken}, base, 1
+    while name.lower() in taken:
+        n += 1
+        name = "%s_%d" % (base, n)
+    return name
+
+
+def _checked_name(name):
+    """name, if it can be a queue's and no program can take it for an option."""
+    if not isinstance(name, str) or not re.fullmatch(r"(?!-)[^\s/#\\'\"?\x00-\x20\x7f]{1,127}", name):
+        raise PrintError(_("There is no such printer."))
+    return name
+
+
+def _checked_uri(uri):
+    if (not isinstance(uri, str) or len(uri) > 1000 or not re.fullmatch(r"[a-z]+:/[!-~]+", uri)
+            or uri.split(":")[0] not in SCHEMES):
+        raise PrintError(_("That is not the address of a printer."))
+    return uri
+
+
+# ---- Programs
+
+def _tool(name):
+    """The path of a program; the administrator's are not in everybody's PATH."""
+    return shutil.which(name, path=os.environ.get("PATH", "") + ":/usr/sbin:/usr/bin:/sbin:/bin")
+
+
+def _needed(name):
+    path = _tool(name)
+    if path is None:
+        raise PrintError(_("The program %s is missing.") % name)
+    return path
+
+
+def _run(args, limit, text=None):
+    """(exit status, output, errors) of a program; status None if it had to be stopped after limit seconds. It has no
+    terminal where it could ask for a password."""
+    p = subprocess.Popen([_needed(args[0])] + args[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, start_new_session=True, env=dict(os.environ, LC_ALL="C.UTF-8"))
+    try:
+        out, err = p.communicate(text, limit)
+        status = p.returncode
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        status = None
+    return status, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def _admin(args):
+    """The output of a program run as administrator. It has no time limit: the person takes what they want for the
+    password, and what runs as root cannot be stopped from here. So it must not be one that waits for a printer."""
+    if _tool("pkexec") is None:
+        raise PrintError(_("Lumen cannot ask for the administrator's password: the program pkexec is missing. "
+                           "Install the package pkexec (polkit in some systems)."))
+    status, out, err = _run(["pkexec", "--disable-internal-agent", _needed(args[0])] + args[1:], None)
+    if status == 0:
+        return out
+    if status == 126:
+        raise Cancelled(_("Nothing was changed."))
+    if status == 127 and "agent" in err:
+        raise PrintError(_("No program of this session can ask for the administrator's password."))
+    if status == 127:
+        raise PrintError(_("You are not allowed to do that: it needs an administrator's password."))
+    said = [line.split(": ", 1)[-1] for line in err.splitlines() if line.strip() and "deprecated" not in line]
+    raise PrintError(_("It did not work: %s") % _clean(said[-1], 300) if said else _("It did not work."))
+
+
+# ---- The server
+
+def _connect():
+    global cups
+    if cups is None:
+        importlib.invalidate_caches()
+        try:
+            cups = importlib.import_module("cups")
+        except ImportError:
+            raise PrintError(_("Printing is not installed.")) from None
+    cups.setPasswordCB(lambda prompt: "")       # libcups would ask in the terminal
+    try:
+        return cups.Connection()
+    except (RuntimeError, cups.IPPError, cups.HTTPError):
+        raise PrintError(_("The printing service is not running.")) from None
+
+
+@contextlib.contextmanager
+def _server():
+    """A connection to CUPS, whose errors become PrintError."""
+    connection = _connect()
+    try:
+        yield connection
+    except cups.IPPError as e:
+        code, text = (tuple(e.args) + (0, ""))[:2]
+        raise PrintError({
+            cups.IPP_NOT_FOUND: _("It is not there any more."),
+            cups.IPP_NOT_POSSIBLE: _("That cannot be done now: it may have finished already."),
+            cups.IPP_FORBIDDEN: _("You are not allowed to do that."),
+            cups.IPP_NOT_AUTHORIZED: _("You are not allowed to do that."),
+            cups.IPP_NOT_ACCEPTING: _("The printer does not accept jobs."),
+            cups.IPP_SERVICE_UNAVAILABLE: _("The printing service is not running."),
+        }.get(code) or _("CUPS says: %s") % _clean(text, 300)) from None
+    except (cups.HTTPError, RuntimeError):
+        raise PrintError(_("The printing service is not running.")) from None
+
+
+def server_state():
+    """"running", "stopped", or "missing" when CUPS is not installed."""
+    try:
+        _connect()
+        return "running"
+    except PrintError:
+        return "missing" if cups is None or _tool("cupsd") is None else "stopped"
+
+
+def _install_command():
+    family = lumen_distro.family()
+    names = {"debian": ["cups", "cups-client", "cups-ipp-utils", "cups-filters", "ipp-usb"],
+             "fedora": ["cups", "cups-client", "/usr/bin/ipptool", "cups-filters", "/usr/bin/driverless", "ipp-usb"],
+             "suse": ["cups", "cups-client", "cups-filters", "ipp-usb"],
+             "arch": ["cups", "cups-filters", "ipp-usb"]}.get(family)
+    if names is None:
+        raise PrintError(_("Lumen does not know how to install programs in this system. Install the package cups."))
+    if cups is None:
+        names.append({"arch": "python-pycups", "suse": "python3-pycups"}.get(family, "python3-cups"))
+    return {"debian": ["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y"],
+            "fedora": ["dnf", "install", "-y"], "suse": ["zypper", "--non-interactive", "install"],
+            "arch": ["pacman", "-S", "--noconfirm", "--needed"]}[family] + names
+
+
+def install_server():
+    """Install CUPS and, where installing does not start it, start it (that asks for the password again)."""
+    _admin(_install_command())
+    if server_state() == "stopped":
+        start_server()
+
+
+def start_server():
+    """Start CUPS, now and each time the computer starts."""
+    _admin(["systemctl", "enable", "--now", "cups.service"] if _tool("systemctl") else ["service", "cups", "start"])
+    end = time.monotonic() + 10
+    while server_state() != "running":
+        if time.monotonic() > end:
+            raise PrintError(_("The printing service did not start."))
+        time.sleep(0.2)
+
+
+# ---- The user's own choices: what lpoptions keeps
+
+def _own_choices():
+    """(the default printer or None, {printer: {option: value}}), the system's and over them the user's."""
+    default, chosen = None, {}
+    for path in (os.path.join(os.environ.get("CUPS_SERVERROOT", "/etc/cups"), "lpoptions"),
+                 os.path.expanduser("~/.cups/lpoptions")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            word, _sep, rest = line.partition(" ")
+            name, _sep, rest = rest.partition(" ")
+            if word not in ("Default", "Dest"):
+                continue
+            name, slash, _instance = name.partition("/")
+            if word == "Default":
+                default = name
+            if slash:
+                continue
+            for key, value in re.findall(r"""([^\s=]+)=("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:\\.|[^\s\\])*)""", rest):
+                if value[:1] in ("'", '"'):
+                    value = value[1:-1]
+                chosen.setdefault(name.lower(), {})[key] = re.sub(r"\\(.)", r"\1", value)
+    return default, chosen
+
+
+def _default(connection, names):
+    """The printer used when none is said, as lp finds it: the environment, the user's choice, the server's."""
+    known = {n.lower(): n for n in names}
+    for name in (os.environ.get("LPDEST"), os.environ.get("PRINTER"), _own_choices()[0], connection.getDefault()):
+        if name and name.partition("/")[0].lower() in known:
+            return known[name.partition("/")[0].lower()]
+    return None
+
+
+# ---- The printers there are
+
+def _model(text):
+    """The make and model, without what CUPS adds to it."""
+    return _clean(re.split(r" - IPP Everywhere|, driverless,", str(text or ""))[0])
+
+
+def _queues(connection):
+    """CUPS's printers, without those that programs make for a while to print on one that is not set up."""
+    out = {}
+    for name, p in connection.getPrinters().items():
+        if p.get("device-uri", "").startswith(("ipp", "dnssd")):
+            try:
+                if connection.getPrinterAttributes(name, requested_attributes=["printer-is-temporary"]).get(
+                        "printer-is-temporary"):
+                    continue
+            except cups.IPPError:
+                continue        # it has just gone
+        out[name] = p
+    return out
+
+
+def printers():
+    """The printers set up, by label."""
+    with _server() as c:
+        queues = _queues(c)
+        default = _default(c, queues)
+    out = []
+    for name, p in queues.items():
+        reasons = p.get("printer-state-reasons") or []
+        reasons = [reasons] if isinstance(reasons, str) else reasons
+        state = {cups.IPP_PRINTER_IDLE: "idle", cups.IPP_PRINTER_PROCESSING: "printing"}.get(p.get("printer-state"))
+        out.append(Printer(
+            name, _clean(p.get("printer-info")) or name, _model(p.get("printer-make-and-model")),
+            p.get("device-uri", ""), state or "stopped", [_clean(r) for r in reasons if r != "none"],
+            _clean(p.get("printer-state-message"), 300),
+            not p.get("printer-type", 0) & cups.CUPS_PRINTER_REJECTING, name == default))
+    return sorted(out, key=lambda p: (p.label.casefold(), p.name))
+
+
+def _existing(connection, name):
+    """name's queue, or PrintError: lpadmin would make one that is not there."""
+    queue = connection.getPrinters().get(_checked_name(name))
+    if queue is None:
+        raise PrintError(_("There is no such printer."))
+    return queue
+
+
+# RFC 8011's and CUPS's printer-state-reasons that matter to a person, the worst first
+_REASONS = (
+    ("media-jam", N_("Paper jam")), ("media-empty", N_("Out of paper")), ("media-needed", N_("It needs other paper")),
+    ("cover-open", N_("The cover is open")), ("door-open", N_("A door is open")),
+    ("interlock-open", N_("A door is open")),
+    ("input-tray-missing", N_("The paper tray is missing")), ("output-tray-missing", N_("The output tray is missing")),
+    ("output-area-full", N_("The output tray is full")), ("toner-empty", N_("Out of toner")),
+    ("marker-supply-empty", N_("Out of ink or toner")), ("marker-waste-full", N_("The waste ink box is full")),
+    ("offline", N_("Off or not answering")), ("shutdown", N_("Off or not answering")),
+    ("timed-out", N_("Off or not answering")), ("connecting-to-device", N_("Connecting to the printer")),
+    ("cups-missing-filter", N_("A part of its driver is missing")),
+    ("cups-insecure-filter", N_("CUPS does not trust its driver")), ("spool-area-full", N_("Its memory is full")))
+# these do not stop it
+_WARNINGS = (
+    ("media-low", N_("Little paper left")), ("toner-low", N_("Little toner left")),
+    ("marker-supply-low", N_("Little ink or toner left")),
+    ("marker-waste-almost-full", N_("The waste ink box is almost full")),
+    ("output-area-almost-full", N_("The output tray is almost full")))
+# CUPS gives no reason for a printer that does not answer, only one of these messages, in the language of the job
+_SILENT = ("The printer is not connected.", "The printer is not responding.",
+           "The printer is unreachable at this time.", "The printer may not exist or is unavailable at this time.",
+           "Unable to locate printer")
+
+
+@functools.lru_cache(maxsize=1)
+def _silent():
+    """How the messages of _SILENT begin, in English and in the user's language, from CUPS's own translation."""
+    found = list(_SILENT)
+    setting = next((os.environ[v] for v in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(v)), "")
+    language = re.match(r"[A-Za-z_]*", setting)[0]
+    for name in {language, language.split("_")[0]} - {"", "C", "POSIX"}:
+        for folder in ("/usr/share/cups/locale", "/usr/share/locale"):
+            try:
+                with open("%s/%s/cups_%s.po" % (folder, name, name), encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            for english, own in re.findall(r'^msgid "(.+)"\nmsgstr "(.+)"$', text, re.M):
+                own = own.split('\\"')[0].strip()
+                if own and english.startswith(_SILENT):
+                    found.append(own)
+    return tuple(found)
+
+
+def _known(reasons, table):
+    bare = {re.sub(r"-(error|warning|report)$", "", r) for r in reasons}
+    return next((_(text) for key, text in table if key in bare), None)
+
+
+def state_text(printer):
+    """How the printer is, in a few plain words."""
+    problem, warning = _known(printer.reasons, _REASONS), _known(printer.reasons, _WARNINGS)
+    if printer.state == "stopped":
+        return "%s. %s" % (_("Stopped"), problem) if problem else _("Stopped")
+    if printer.state == "printing" and printer.message.startswith(_silent()):
+        return _("Off or not answering")
+    if problem:
+        return problem
+    if not printer.accepting:
+        return _("It does not accept jobs")
+    state = _("Printing") if printer.state == "printing" else _("Ready")
+    return "%s. %s" % (state, warning) if warning else state
+
+
+# ---- Finding printers
+
+def _service(uri):
+    """The DNS-SD name in an address like ipp://Name._ipp._tcp.local/, or None."""
+    m = re.match(r"[a-z]+://([^/?]+?)\._[a-z0-9-]+\._tcp\.", uri)
+    return unquote(m[1]).lower() if m else None
+
+
+def _keys(uri):
+    """What says that two addresses are the same printer's."""
+    service, keys = _service(uri), {uri}
+    if service is not None:
+        keys.add(("service", service))
+    elif uri.startswith(("ipp:", "ipps:")):
+        try:
+            parts = urlsplit(uri)
+            keys.add((unquote(parts.hostname or "").rstrip(".").lower(), parts.port or 631, parts.path.strip("/")))
+        except ValueError:
+            pass
+    uuid = re.search(r"[?&]uuid=([0-9A-Fa-f-]{36})", uri)
+    if uuid:
+        keys.add(("uuid", uuid[1].lower()))
+    return keys
+
+
+def _set_up():
+    """The keys of the printers there are; none while CUPS does not run."""
+    try:
+        with _server() as c:
+            return set().union(*(_keys(p.get("device-uri", "")) for p in _queues(c).values()))
+    except PrintError:
+        return set()
+
+
+def discover(timeout=6):
+    """The driverless printers that say they are there, on the network or on USB through ipp-usb, and are not set up.
+    It takes timeout seconds and no password."""
+    # not service_scheme, which CUPS 2.4 gives as "=ipp"
+    fields = ("service_name", "service_domain", "service_hostname", "service_uri", "txt_ty", "txt_rp", "txt_uuid",
+              "txt_pdl", "txt_usb_mfg", "txt_usb_mdl")
+    # NUL between the fields: whatever a name has inside, it is still one field
+    status, out, _err = _run(["ippfind", "-T", str(int(timeout)), "_ipp._tcp", "_ipps._tcp", "-x", _needed("printf"),
+                              r"%s\0" * len(fields)] + ["{%s}" % f for f in fields] + [";"], timeout + 5)
+    if status not in (0, 1, None) and not out:
+        raise PrintError(_("The network could not be searched for printers. Is Avahi running?"))
+    values, seen, found = out.split("\0"), {}, []
+    for i in range(0, len(values) - len(fields), len(fields)):
+        one = dict(zip(fields, values[i:i + len(fields)]))
+        one["scheme"] = one["service_uri"].partition(":")[0]
+        # one printer says it is there twice, with and without encryption: the plain one, which every printer has
+        if one["scheme"] == "ipp" or (one["scheme"] == "ipps" and one["service_name"] not in seen):
+            seen[one["service_name"]] = one
+    known = _set_up()
+    here = socket.gethostname().split(".")[0].lower()
+    for name, one in seen.items():
+        host = one["service_hostname"].rstrip(".").lower()
+        local = host == "localhost" or host.split(".")[0] == here
+        if local and one["txt_rp"].startswith(("printers/", "classes/")):
+            continue            # a printer of this computer, that it shares
+        uri = "%s://%s._%s._tcp.%s/" % (one["scheme"], quote(name, safe=""), one["scheme"],
+                                        quote(one["service_domain"].strip(".") or "local", safe=""))
+        keys = _keys(uri) | _keys(one["service_uri"]) | {("uuid", one["txt_uuid"].lower())}
+        if keys & known:
+            continue
+        formats = one["txt_pdl"].lower().split(",")
+        model = one["txt_ty"] or "%(txt_usb_mfg)s %(txt_usb_mdl)s" % one
+        with contextlib.suppress(PrintError):
+            found.append(Found(_clean(name) or _("Printer"), _checked_uri(uri), "usb" if local else "network",
+                               _clean(model), any(f in formats for f in DRIVERLESS)))
+    return sorted(found, key=lambda f: f.label.casefold())
+
+
+def _device_id(text):
+    """"Maker Model" of an IEEE 1284 device id."""
+    fields = {k.strip().upper(): v.strip() for k, _sep, v in (part.partition(":") for part in text.split(";"))}
+    maker, model = fields.get("MFG", fields.get("MANUFACTURER", "")), fields.get("MDL", fields.get("MODEL", ""))
+    return model if model.lower().startswith(maker.lower()) else "%s %s" % (maker, model)
+
+
+def discover_all():
+    """Every printer CUPS can find, old ones too, that is not set up. An administrator's: it asks for the password."""
+    out = _admin(["lpinfo"] + _where() + ["--timeout", str(DEEP_LIMIT), "-l", "-v"])
+    devices = []
+    for line in out.splitlines():
+        key, sep, value = line.partition(" = ")
+        if line.startswith("Device: uri"):
+            devices.append({"uri": value.strip()})
+        elif sep and devices:
+            devices[-1][key.strip()] = value.strip()
+    known, found = _set_up(), []
+    for d in devices:
+        uri = d["uri"].removeprefix("driverless:")
+        # CUPS's own way to say it: any program can use the plain one
+        uri = re.sub(r"^dnssd://([^/?]+\._(ipps?)\._tcp\.[^/?]+)/?(\?.*)?$", r"\2://\1/", uri)
+        driverless = uri.startswith(("ipp:", "ipps:"))
+        try:
+            keys = _keys(_checked_uri(uri)) | _keys(d["uri"])
+        except PrintError:
+            continue            # also the bare "socket" or "ipp" that say what could be typed
+        if keys & known:
+            continue
+        model = d.get("make-and-model", "")
+        if model in ("", "Unknown"):
+            model = _device_id(d.get("device-id", ""))
+        model = _model(model)
+        kind = "usb" if uri.startswith(("usb:", "hp:/usb")) else "network" if d.get("class") == "network" else "other"
+        found.append((keys, Found(_clean(d.get("info")) or model or _clean(uri), uri, kind, model, driverless)))
+    kept, seen = [], set()
+    found.sort(key=lambda x: (not x[1].driverless, x[1].uri.startswith("ipps:"), x[1].label.casefold()))
+    for keys, f in found:
+        if not keys & seen:
+            seen |= keys
+            kept.append(f)
+    return kept
+
+
+_QUESTION = b"""{
+OPERATION Get-Printer-Attributes
+GROUP operation-attributes-tag
+ATTR charset attributes-charset utf-8
+ATTR naturalLanguage attributes-natural-language en
+ATTR uri printer-uri $uri
+ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-and-model,document-format-supported
+}
+"""
+
+
+def _ask(uri, limit=None):
+    """What the printer at an IPP address says of itself, {attribute: value}, or None if it does not answer in time.
+    "printer-uri" is where it was, with its host's name when the address had a DNS-SD one."""
+    end = time.monotonic() + (limit or ASK_LIMIT)
+    for version in ("2.0", "1.1"):          # some old ones know only the second
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        _status, out, _err = _run(["ipptool", "-T", str(int(left) + 1), "-V", version, "-X", uri, "/dev/stdin"], left,
+                                  _QUESTION)
+        try:
+            answer = plistlib.loads(out.encode())["Tests"][0]
+            if answer["StatusCode"].startswith("successful"):
+                # a text that says its language comes as {"language", "string"}
+                said = {k: v.get("string", "") if isinstance(v, dict) else v
+                        for group in answer["ResponseAttributes"] for k, v in group.items()}
+                return {**said, "printer-uri": answer["RequestAttributes"][0]["printer-uri"]}
+        except (ExpatError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            continue                        # cut short, or not an answer
+    return None
+
+
+def _takes(attributes):
+    formats = attributes.get("document-format-supported", [])
+    formats = [formats] if isinstance(formats, str) else formats
+    return any(f in formats for f in DRIVERLESS)
+
+
+def _open_ports(host, ports):
+    """Those of ports where something listens. Nothing is sent: a printer would print it."""
+    _status, out, _err = _run(["getent", "ahosts", host], ASK_LIMIT)
+    addresses = list(dict.fromkeys(line.split()[0] for line in out.splitlines() if line.strip()))[:3]
+    if not addresses:
+        raise PrintError(_("There is no %s on the network.") % host)
+
+    def answers(where):
+        try:
+            socket.create_connection(where, 3).close()
+            return where[1]
+        except OSError:
+            return None
+    with ThreadPoolExecutor(9) as pool:
+        got = set(pool.map(answers, [(a, p) for a in addresses for p in ports]))
+    return [p for p in ports if p in got]
+
+
+def probe(address):
+    """The printers that answer at a name, an IP or an address like ipp://host/ipp/print; none if nothing does."""
+    wrong = PrintError(_("That is not an address. Write a name or a number, like 192.168.1.50."))
+    text = address.strip()
+    if len(text) > 500 or re.search(r"[^!-~]", text):          # urlsplit would drop some of them
+        raise wrong
+    try:
+        parts = urlsplit(text if "://" in text else "//" + ("[%s]" % text if text.count(":") > 1 and "[" not in text
+                                                              else text))
+        host, port = parts.hostname or "", parts.port
+    except ValueError:
+        raise wrong from None
+    if parts.scheme not in ("", "ipp", "ipps", "http", "https", "socket", "lpd") or "@" in parts.netloc:
+        raise wrong
+    try:
+        shown = "[%s]" % host if ipaddress.ip_address(host).version == 6 else host
+    except ValueError:
+        shown = host
+        if len(host) > 253 or not re.fullmatch(r"[a-z0-9]([a-z0-9._-]*[a-z0-9])?\.?", host):
+            raise wrong from None
+    if parts.scheme in ("http", "https"):       # pasted from the browser: the printer's page, not where it prints
+        parts, port = urlsplit("//" + shown), None
+    if parts.scheme in ("socket", "lpd"):
+        port = port or {"socket": 9100, "lpd": 515}[parts.scheme]
+        uri = _checked_uri(text if urlsplit(text).path or parts.scheme == "socket" else text + "/")
+        return [Found(host, uri, "network", "", False)] if _open_ports(host, [port]) else []
+    wanted = [port or 631] if parts.scheme or port else [631, 9100, 515]
+    ports, found = _open_ports(host, wanted), []
+    if wanted[0] in ports:
+        paths = [parts.path] if parts.path.strip("/") else ["/ipp/print", "/ipp", "/"]
+        end = time.monotonic() + ASK_LIMIT
+        for path in paths:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            uri = "%s://%s%s%s" % (parts.scheme or "ipp", shown, ":%d" % port if port else "", quote(path, safe="/%"))
+            said = _ask(_checked_uri(uri), left)
+            if said:
+                model = _model(said.get("printer-make-and-model"))
+                label = _clean(said.get("printer-dns-sd-name")) or _clean(said.get("printer-info")) or model or host
+                found.append(Found(label, uri, "network", model, _takes(said)))
+                break
+    if not any(f.driverless for f in found):
+        if 9100 in ports and wanted[0] != 9100:
+            found.append(Found(host, "socket://%s:9100" % shown, "network", "", False))
+        elif 515 in ports and wanted[0] != 515:
+            found.append(Found(host, "lpd://%s/" % shown, "network", "", False))
+    return found
+
+
+# ---- Adding and removing
+
+def drivers(words):
+    """[(id, label)] of the drivers CUPS has whose make and model has all of words."""
+    words = words.casefold().split()
+    with _server() as c:
+        # not those that go out to look for printers
+        every = c.getPPDs(exclude_schemes=["driverless", "driverless-fax", "everywhere"])
+    out = [(name, _clean(d.get("ppd-make-and-model"))) for name, d in every.items()
+           if name not in ("raw", "everywhere")]
+    return sorted(((n, label) for n, label in out if label and all(w in label.casefold() for w in words)),
+                  key=lambda d: (d[1].casefold(), d[0]))
+
+
+def _where():
+    """The server, for the programs that run as root: they do not see this user's settings."""
+    server = cups.getServer() if cups else ""
+    if server.startswith("/"):
+        return ["-h", server]
+    return ["-h", "%s:%d" % (server, cups.getPort())] if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", server) else []
+
+
+def _describe(uri):
+    """The description CUPS needs of a printer without a driver, a PPD that cups-filters makes of what it says.
+
+    lpadmin -m everywhere would have cupsd ask the printer, with no time limit: one that goes silent leaves the whole
+    print service busy for nothing, and then crashes it (CUPS 2.4.10)."""
+    silent = _("The printer does not answer. Is it on?")
+    unfit = _("This printer needs a driver: choose its maker and model.")
+    said = _ask(uri)
+    if said is None:
+        raise PrintError(silent)
+    if not _takes(said):
+        raise PrintError(unfit)
+    status, ppd, _err = _run(["driverless", _checked_uri(said["printer-uri"])], DESCRIBE_LIMIT)
+    if status is None:
+        raise PrintError(silent)
+    # a printer could have put there a command for foomatic-rip to run (CVE-2024-47177): this kind never has one
+    if status != 0 or not ppd.startswith("*PPD-Adobe") or re.search(r"^\s*\*\s*Foomatic", ppd, re.M | re.I):
+        raise PrintError(unfit)
+    return ppd
+
+
+def add(found, label=None, driver=None):
+    """Set up a printer that was found, without a driver or with one of drivers(); the name of its queue. An
+    administrator's. It never touches a queue there is already."""
+    uri = _checked_uri(found.uri)
+    label = _clean(label or found.label) or _("Printer")
+    if driver is None:
+        if not uri.startswith(("ipp:", "ipps:")):
+            raise PrintError(_("This printer needs a driver: choose its maker and model."))
+        ppd = _describe(uri)            # before the password: it may not answer
+    elif not re.fullmatch(r"(?!-)[^\x00-\x20\x7f][^\x00-\x1f\x7f]{0,900}", driver):
+        raise PrintError(_("There is no such driver."))
+    with _server() as c:
+        before = c.getPrinters()
+        first = _default(c, before) is None
+    name = _queue_name(label, before)
+    with tempfile.NamedTemporaryFile("w", prefix="lumen-print-", suffix=".ppd", encoding="utf-8") as f:
+        if driver is None:
+            f.write(ppd)
+            f.flush()
+        # retry-job: a printer that was off prints when it is on again, with no administrator to resume it
+        _admin(["lpadmin"] + _where() + ["-p", name, "-v", uri, "-D", label] +
+               (["-P", f.name] if driver is None else ["-m", driver]) +
+               ["-o", "printer-is-shared=false", "-o", "printer-error-policy=retry-job", "-E"])
+    with _server() as c:
+        _existing(c, name)
+    if first:
+        with contextlib.suppress(PrintError):       # it is added, all the same
+            set_default(name)
+    return name
+
+
+def remove(name):
+    """Take a printer away, with its jobs and what the user chose for it. An administrator's."""
+    with _server() as c:
+        _existing(c, name)
+    _admin(["lpadmin"] + _where() + ["-x", name])
+    if name.lower() in _own_choices()[1] or (_own_choices()[0] or "").lower() == name.lower():
+        _run(["lpoptions", "-x", name], ASK_LIMIT)
+
+
+def resume_printer(name):
+    """Make a printer that was stopped, or that takes no jobs, go on. An administrator's."""
+    with _server() as c:
+        _existing(c, name)
+    _admin(["lpadmin"] + _where() + ["-p", name, "-E"])
+
+
+# ---- What the user chooses
+
+def _lpoptions(*args):
+    status, _out, err = _run(["lpoptions", *args], ASK_LIMIT)
+    if status != 0:
+        raise PrintError(_("It could not be saved: %s") % _clean(err.split(": ", 1)[-1], 300))
+
+
+def set_default(name):
+    """Print here when no printer is said. Only for this user, so it needs no password."""
+    with _server() as c:
+        _existing(c, name)
+    _lpoptions("-d", name)
+
+
+def test_page(name):
+    """Print CUPS's test page, with what the user chose for this printer; the job's number."""
+    page = next((p for p in ("/usr/share/cups/data/testprint", "/usr/share/cups/data/default-testpage.pdf")
+                 if os.path.exists(p)), None)
+    if page is None:
+        raise PrintError(_("CUPS has no test page here."))
+    with _server() as c:
+        _existing(c, name)
+        return c.printFile(name, page, _("Test page"), _own_choices()[1].get(name.lower(), {}))
+
+
+# the options shown, each with the names drivers give it, and the standard name lp takes for the same thing
+_OPTIONS = ((N_("Paper"), ("PageSize",), "media"), (N_("Color"), ("ColorModel", "ColorMode"), "print-color-mode"),
+            (N_("Two sides"), ("Duplex", "EFDuplex", "JCLDuplex"), "sides"),
+            (N_("Quality"), ("cupsPrintQuality", "PrintQuality", "Quality", "OutputMode", "Resolution"),
+             "print-quality"),
+            (N_("Paper type"), ("MediaType",), "media-type"))
+_CHOICES = {
+    "Color": {"RGB": N_("Color"), "Color": N_("Color"), "CMYK": N_("Color"), "Gray": N_("Black and white"),
+              "Grayscale": N_("Black and white"), "Black": N_("Black and white"), "Mono": N_("Black and white")},
+    "Two sides": {"None": N_("One side"), "DuplexNoTumble": N_("Both sides, turned on the long edge"),
+                  "DuplexTumble": N_("Both sides, turned on the short edge")},
+    "Quality": {"Draft": N_("Draft"), "Normal": N_("Normal"), "High": N_("High")},
+    "Paper": {"Letter": N_("Letter"), "Legal": N_("Legal"), "Executive": N_("Executive"), "Tabloid": N_("Tabloid"),
+              "Env10": N_("Envelope No. 10"), "EnvDL": N_("Envelope DL"), "EnvC5": N_("Envelope C5"),
+              "EnvC6": N_("Envelope C6"), "EnvMonarch": N_("Envelope Monarch")},
+    "Paper type": {"Auto": N_("Automatic"), "Stationery": N_("Plain paper"), "Plain": N_("Plain paper"),
+                   "StationeryInkjet": N_("Inkjet paper"), "StationeryLetterhead": N_("Letterhead"),
+                   "Cardstock": N_("Card"), "Envelope": N_("Envelope"), "Labels": N_("Labels"),
+                   "Transparency": N_("Transparency"), "Photographic": N_("Photo paper"),
+                   "PhotographicGlossy": N_("Photo paper, glossy"), "PhotographicMatte": N_("Photo paper, matte"),
+                   "PhotographicHighGloss": N_("Photo paper, very glossy"),
+                   "PhotographicSatin": N_("Photo paper, satin"),
+                   "PhotographicSemiGloss": N_("Photo paper, semi-gloss"), "Other": N_("Other")}}
+
+
+def _choice_label(option, value, text):
+    known = _CHOICES[option].get(value)
+    if known:
+        return _(known)
+    if option == "Paper":
+        base, dot, kind = value.partition(".")
+        if dot and kind.lower() in ("borderless", "fullbleed"):
+            return _("%s, no margins") % _choice_label(option, base, base)
+        size = re.fullmatch(r"([\d.]+)x([\d.]+)(mm)?", value)
+        if size:
+            return "%s × %s %s" % (size[1], size[2], size[3] or _("in"))
+        size = re.fullmatch(r"w(\d+)h(\d+)", value)
+        if size and text in ("", value):
+            return "%d × %d mm" % tuple(round(int(n) * 25.4 / 72) for n in size.groups())
+    if text and text != value:
+        return _clean(text)
+    return _clean(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value))
+
+
+def _ppd_options(connection, name):
+    """[(option, its key, [(value, label)], the default)] of what the printer offers."""
+    try:
+        path = connection.getPPD(name)
+    except cups.IPPError as e:
+        if e.args and e.args[0] == cups.IPP_NOT_FOUND:
+            return []           # a queue with no description, that sends all as it is
+        raise
+    try:
+        ppd = cups.PPD(path)
+        ppd.localize()
+        out = []
+        for option, keys, _standard in _OPTIONS:
+            o = next((o for o in map(ppd.findOption, keys) if o is not None), None)
+            if o is None:
+                continue
+            # what lpoptions could not keep as it is, is not offered
+            choices = [(c["choice"], _choice_label(option, c["choice"], c.get("text", ""))) for c in o.choices
+                       if re.fullmatch(r"[A-Za-z0-9][\w.+-]*", c["choice"], re.A) and c["choice"] != "Custom"]
+            labels = [label for _value, label in choices]
+            choices = [(v, "%s (%s)" % (label, v) if labels.count(label) > 1 else label) for v, label in choices]
+            if len(choices) > 1:
+                out.append((option, o.keyword, choices, o.defchoice))
+        return out
+    except RuntimeError:
+        return []
+    finally:
+        os.unlink(path)
+
+
+def options(name):
+    """What can be chosen for a printer, and what is chosen now by this user or else by the printer."""
+    with _server() as c:
+        _existing(c, name)
+        offered = _ppd_options(c, name)
+    own = _own_choices()[1].get(name.lower(), {})
+    out = []
+    for option, key, choices, default in offered:
+        values = [v for v, _label in choices]
+        out.append(Option(key, _(option), choices,
+                          next((v for v in (own.get(key), default) if v in values), values[0])))
+    return out
+
+
+def set_options(name, values):
+    """Keep {key: value} of options(name) for this user, so it needs no password."""
+    offered = {o.key: [v for v, _label in o.choices] for o in options(name)}
+    args = ["-p", name]
+    for key, value in values.items():
+        if value not in offered.get(key, ()):
+            raise PrintError(_("The printer does not offer that."))
+        args += ["-o", "%s=%s" % (key, value)]
+        # the same thing under its other name would win over it
+        args += ["-r", next(standard for _option, keys, standard in _OPTIONS if key in keys)]
+    if values:
+        _lpoptions(*args)
+
+
+# ---- The queue
+
+def jobs():
+    """This user's jobs that have not finished, the oldest first."""
+    with _server() as c:
+        every = c.getJobs(which_jobs="not-completed", my_jobs=True, requested_attributes=[
+            "job-id", "job-name", "job-state", "job-state-reasons", "job-printer-uri", "job-k-octets",
+            "time-at-creation"])
+        stopped = {n for n, p in (c.getPrinters() if every else {}).items()
+                   if p.get("printer-state") == cups.IPP_PRINTER_STOPPED}
+    out = []
+    for number, j in sorted(every.items()):
+        reasons = j.get("job-state-reasons") or []
+        reasons = [_clean(r) for r in ([reasons] if isinstance(reasons, str) else reasons) if r != "none"]
+        state = {cups.IPP_JOB_PENDING: "pending", cups.IPP_JOB_HELD: "held",
+                 cups.IPP_JOB_PROCESSING: "printing"}.get(j.get("job-state"), "stopped")
+        if state == "held" and "resources-are-not-ready" in reasons:
+            state = "stopped"           # it failed, and CUPS holds it to try again later
+        printer = unquote(j.get("job-printer-uri", "").rpartition("/")[2])
+        if state == "pending" and printer in stopped and "printer-stopped" not in reasons:
+            reasons.append("printer-stopped")       # CUPS says it only of a job it had begun
+        out.append(Job(number, _clean(j.get("job-name")) or _("Untitled"), printer, state, reasons,
+                       int(j.get("job-k-octets") or 0) * 1024, int(j.get("time-at-creation") or 0)))
+    return out
+
+
+def job_text(job):
+    """How the job is, in a few plain words."""
+    if job.state == "pending" and "printer-stopped" in job.reasons:
+        return _("Waiting: the printer is stopped")
+    if "cups-held-for-authentication" in job.reasons:
+        return _("Waiting for a password")
+    if job.state == "stopped":
+        return _("It failed. It will be tried again") if "resources-are-not-ready" in job.reasons else _("Stopped")
+    return {"pending": _("Waiting"), "held": _("On hold"), "printing": _("Printing")}[job.state]
+
+
+def hold(id):
+    """Keep a job from being printed until release."""
+    with _server() as c:
+        c.setJobHoldUntil(int(id), "indefinite")
+
+
+def release(id):
+    with _server() as c:
+        c.setJobHoldUntil(int(id), "no-hold")
+
+
+def cancel(id):
+    with _server() as c:
+        c.cancelJob(int(id))
+
+
+def retry(id):
+    """Print a job from its start again: one that failed, is stuck or has finished."""
+    with _server() as c:
+        state = c.getJobAttributes(int(id), requested_attributes=["job-state"]).get("job-state")
+        if state in (cups.IPP_JOB_CANCELED, cups.IPP_JOB_ABORTED, cups.IPP_JOB_COMPLETED):
+            c.restartJob(int(id))
+        else:
+            if state in (cups.IPP_JOB_PROCESSING, cups.IPP_JOB_STOPPED):
+                c.setJobHoldUntil(int(id), "indefinite")        # stops what is being sent
+            c.setJobHoldUntil(int(id), "no-hold")
