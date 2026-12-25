@@ -725,7 +725,7 @@ def _choice_label(option, value, text):
     if known:
         return _(known)
     if option == "Paper":
-        base, dot, kind = value.partition(".")
+        base, dot, kind = value.rpartition(".")
         if dot and kind.lower() in ("borderless", "fullbleed"):
             return _("%s, no margins") % _choice_label(option, base, base)
         size = re.fullmatch(r"([\d.]+)x([\d.]+)(mm)?", value)
@@ -735,7 +735,12 @@ def _choice_label(option, value, text):
         if size and text in ("", value):
             return "%d × %d mm" % tuple(round(int(n) * 25.4 / 72) for n in size.groups())
     if text and text != value:
+        with contextlib.suppress(UnicodeError):     # cups-filters writes UTF-8 in a description that says Latin-1
+            text = text.encode("latin-1").decode()
         return _clean(text)
+    maker = re.fullmatch(r"com\.([a-z]+)\.([\w.-]+)", value, re.I)     # a name of the maker's own
+    if maker:
+        return "%s %s" % (maker[1].capitalize(), maker[2].upper())
     return _clean(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value))
 
 

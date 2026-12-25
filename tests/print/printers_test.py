@@ -597,6 +597,17 @@ class Words(unittest.TestCase):
                                      ("held", ["cups-held-for-authentication"], "Waiting for a password")):
             self.assertEqual(lp.job_text(WAITING._replace(state=state, reasons=reasons)), text)
 
+    def test_what_a_printer_calls_its_choices(self):
+        # as cups-filters describes a Brother DCP-T510W; its UTF-8 comes read as Latin-1
+        for option, value, text, label in (
+                ("Paper", "3.5x5.Borderless", "3.5 x 5\u00e2\u0080\u00b3 (Borderless)", "3.5 × 5 in, no margins"),
+                ("Paper", "3.5x5", "", "3.5 × 5 in"),
+                ("Paper", "Odd", "5\u00e2\u0080\u00b3 card", "5″ card"),
+                ("Paper", "Odd", "Größe", "Größe"),
+                ("Paper type", "Com.brother.bp71", "Com.brother.bp71", "Brother BP71"),
+                ("Paper type", "ThickPaper", "", "Thick Paper")):
+            self.assertEqual(lp._choice_label(option, value, text), label)
+
 
 if __name__ == "__main__":
     unittest.main()
