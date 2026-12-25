@@ -15,7 +15,7 @@ conf.set('pkgdatadir', prefix / pkgdatadir)
 conf.set('bindir', bindir)
 conf.set('sysconfdir', prefix / get_option('sysconfdir'))
 
-foreach m : ['lumen_printers']
+foreach m : ['lumen_printers', 'lumen_print_art']
   configure_file(input: 'src' / m + '.py.in', output: m + '.py',
                  configuration: conf, install_dir: pkgdatadir)
 endforeach

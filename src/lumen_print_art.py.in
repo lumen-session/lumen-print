@@ -1,0 +1,589 @@
+"""What lumen-print draws itself: the printer, which tells how it is, the icons and the colours, all from the theme's.
+
+Drawn with cairo at whatever size and scale it is shown, so nothing is a picture file. Only what moves is drawn again,
+and nothing moves when the desktop's animations are off."""
+import math
+
+import cairo
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk
+
+SIZE = 280, 208         # of the big drawing, in its own units
+CYCLE = 3.6             # seconds a sheet takes to come out, and to go
+SWEEP = 1.7             # and the bar's light to cross it
+FRAME = 30000           # microseconds between two drawings of what moves
+NEEDS = ("paper", "ink", "cover")
+
+
+# ---- Colours: (red, green, blue), from 0 to 1
+
+def rgb(text):
+    return tuple(int(text[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def css(colour):
+    return "#" + "".join("%02x" % round(c * 255) for c in colour)
+
+
+def mix(a, b, part):
+    """part of a over b."""
+    return tuple(x * part + y * (1 - part) for x, y in zip(a, b))
+
+
+def light(colour):
+    """The relative luminance of WCAG."""
+    return sum(k * (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4)
+               for k, c in zip((.2126, .7152, .0722), colour))
+
+
+def contrast(a, b):
+    a, b = sorted((light(a), light(b)), reverse=True)
+    return (a + .05) / (b + .05)
+
+
+def readable(colour, on, least=4.5):
+    """colour, taken towards white or black only as far as it takes to read on another."""
+    end = (1, 1, 1) if light(on) < .18 else (0, 0, 0)
+    return next(c for c in (mix(end, colour, step / 20) for step in range(21)) if contrast(c, on) >= least or c == end)
+
+
+def palette(theme):
+    """The colours of the window, from those of Lumen's theme and three of its own that read on it."""
+    bg, fg, accent, on = (rgb(theme[k]) for k in ("bg", "fg", "accent", "on"))
+    dark = light(bg) < .18
+    card = mix(fg, bg, .055) if dark else mix((1, 1, 1), bg, .65)
+    p = {"bg": bg, "fg": fg, "accent": accent, "on": on, "dark": dark, "card": card,
+         "raised": mix(fg, bg, .11 if dark else .09), "line": mix(fg, bg, .13), "soft": mix(fg, bg, .72),
+         "tint": mix(accent, bg, .16)}
+    p["soft"] = readable(p["soft"], p["raised"])
+    # shapes, not words: 3 to 1 is enough for them, and keeps their colour
+    for name, colour in (("green", "#79d08c" if dark else "#37a058"), ("amber", "#f2b34c" if dark else "#cf8412"),
+                         ("red", "#f7768e" if dark else "#d23b48"), ("mark", css(accent))):
+        p[name] = readable(rgb(colour), p["raised"], 3)
+    return p
+
+
+def colour_of(condition, colours):
+    """The one that goes with a condition of lumen_printers. Never alone: the words are always there."""
+    return colours[_COLOUR.get(condition, "amber")]
+
+
+_COLOUR = {"ready": "green", "printing": "mark", "fault": "red", "off": "soft", "none": "soft"}
+
+
+# ---- Shapes
+
+def rounded(cr, x, y, w, h, r, below=None):
+    """A box with round corners; below: the radius of the two at the bottom, if it is another."""
+    below = r if below is None else below
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - below, y + h - below, below, 0, math.pi / 2)
+    cr.arc(x + below, y + h - below, below, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, -math.pi / 2)
+    cr.close_path()
+
+
+def down(y, h, top, bottom):
+    """From one colour to another, downwards."""
+    g = cairo.LinearGradient(0, y, 0, y + h)
+    g.add_color_stop_rgb(0, *top)
+    g.add_color_stop_rgb(1, *bottom)
+    return g
+
+
+def shade(cr, x, y, rx, ry, colour, alpha):
+    """A soft spot of light or shadow."""
+    cr.save()
+    cr.translate(x, y)
+    cr.scale(rx, ry)
+    g = cairo.RadialGradient(0, 0, 0, 0, 0, 1)
+    for at in range(25):
+        g.add_color_stop_rgba(at / 24, *colour, alpha * (1 - at / 24) ** 2)
+    cr.set_source(g)
+    cr.arc(0, 0, 1, 0, 2 * math.pi)
+    cr.fill()
+    cr.restore()
+
+
+# ---- Icons: lines on a square of 16
+
+def _lines(*points):
+    def draw(cr):
+        for path in points:
+            cr.move_to(*path[0])
+            for point in path[1:]:
+                cr.line_to(*point)
+        cr.stroke()
+    return draw
+
+
+def _more(cr):
+    for x in (3.5, 8, 12.5):
+        cr.arc(x, 8, 1.35, 0, 2 * math.pi)
+        cr.fill()
+
+
+def _pause(cr):
+    for x in (5.25, 10.75):
+        cr.move_to(x, 3.5)
+        cr.line_to(x, 12.5)
+    cr.set_line_width(2)
+    cr.stroke()
+
+
+def _play(cr):
+    cr.move_to(5.25, 3.5)
+    cr.line_to(12.25, 8)
+    cr.line_to(5.25, 12.5)
+    cr.close_path()
+    cr.fill_preserve()
+    cr.stroke()
+
+
+def _again(cr):
+    cr.arc(8, 8, 5.25, 0, math.pi * 1.76)
+    cr.stroke()
+    _lines([(12.6, 1.9), (12.6, 4.9), (9.6, 4.9)])(cr)
+
+
+def _page(cr):
+    cr.move_to(9.5, 1.75)
+    cr.line_to(4.5, 1.75)
+    cr.arc_negative(4.5, 3, 1.25, -math.pi / 2, math.pi)
+    cr.line_to(3.25, 13)
+    cr.arc_negative(4.5, 13, 1.25, math.pi, math.pi / 2)
+    cr.line_to(11.5, 14.25)
+    cr.arc_negative(11.5, 13, 1.25, math.pi / 2, 0)
+    cr.line_to(12.75, 5)
+    cr.close_path()
+    cr.move_to(9.5, 1.75)
+    cr.line_to(9.5, 5)
+    cr.line_to(12.75, 5)
+    cr.stroke()
+
+
+def _document(cr):
+    _page(cr)
+    _lines([(5.75, 8.25), (10.25, 8.25)], [(5.75, 11), (8.75, 11)])(cr)
+
+
+def _search(cr):
+    cr.arc(7, 7, 4.5, 0, 2 * math.pi)
+    cr.stroke()
+    _lines([(10.4, 10.4), (13.75, 13.75)])(cr)
+
+
+def _address(cr):
+    """A globe."""
+    cr.arc(8, 8, 6, 0, 2 * math.pi)
+    cr.stroke()
+    cr.save()
+    cr.translate(8, 8)
+    cr.scale(.45, 1)
+    cr.arc(0, 0, 6, 0, 2 * math.pi)
+    cr.restore()
+    cr.stroke()
+    _lines([(2, 8), (14, 8)])(cr)
+
+
+def _star(cr):
+    for i in range(10):
+        r, a = (6.4, 2.9)[i % 2], -math.pi / 2 + i * math.pi / 5
+        cr.line_to(8 + r * math.cos(a), 8.5 + r * math.sin(a))
+    cr.close_path()
+    cr.stroke()
+
+
+def _bin(cr):
+    _lines([(2.75, 4.25), (13.25, 4.25)], [(6, 4), (6, 2.25), (10, 2.25), (10, 4)],
+           [(4.25, 4.5), (4.9, 13.75), (11.1, 13.75), (11.75, 4.5)])(cr)
+
+
+def _drop(cr):
+    cr.move_to(8, 1.75)
+    cr.curve_to(9.8, 4.6, 12.25, 6.7, 12.25, 9.75)
+    cr.arc(8, 9.75, 4.25, 0, math.pi)
+    cr.curve_to(3.75, 6.7, 6.2, 4.6, 8, 1.75)
+    cr.close_path()
+    cr.stroke()
+
+
+def _cover(cr):
+    """A box with its lid up."""
+    rounded(cr, 2, 8.75, 12, 5, 1.25)
+    cr.stroke()
+    _lines([(2.6, 6.25), (12.4, 2.25)])(cr)
+
+
+def _alert(cr):
+    _lines([(8, 2.75), (8, 9)])(cr)
+    cr.arc(8, 12.6, 1.15, 0, 2 * math.pi)
+    cr.fill()
+
+
+ICONS = {
+    "add": _lines([(8, 2.75), (8, 13.25)], [(2.75, 8), (13.25, 8)]), "more": _more,
+    "back": _lines([(9.75, 3.25), (5, 8), (9.75, 12.75)]), "forward": _lines([(6.25, 3.25), (11, 8), (6.25, 12.75)]),
+    "open": _lines([(4, 6.25), (8, 10.25), (12, 6.25)]), "shut": _lines([(4, 9.75), (8, 5.75), (12, 9.75)]), "close": _lines([(4, 4), (12, 12)], [(12, 4), (4, 12)]),
+    "check": _lines([(3, 8.5), (6.5, 12), (13, 4.5)]), "pause": _pause, "play": _play, "again": _again,
+    "document": _document, "paper": _page, "search": _search, "address": _address, "star": _star, "remove": _bin,
+    "ink": _drop, "cover": _cover, "alert": _alert}
+
+
+def draw_icon(cr, name, size):
+    """The icon in the colour that is set, in a square of size from 0, 0."""
+    cr.save()
+    cr.scale(size / 16, size / 16)
+    cr.set_line_width(1.5)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.new_path()
+    ICONS[name](cr)
+    cr.restore()
+
+
+# ---- The printer
+
+def _sheet(cr, colours, x, y, w, h, printed):
+    """A sheet of paper; printed: with something on it, the theme's colours among it."""
+    white = mix((1, 1, 1), colours["fg"], .8) if colours["dark"] else (1, 1, 1)
+    cr.save()
+    rounded(cr, x, y, w, h, 2)
+    cr.set_source(down(y, h, mix(white, colours["bg"], .9), white))
+    cr.fill_preserve()
+    cr.clip()
+    if printed:
+        ink = mix(colours["bg"] if colours["dark"] else colours["fg"], white, .3)
+        cr.set_source_rgb(*mix(colours["accent"], white, .9))
+        rounded(cr, x + 10, y + h - 20, w - 20, 10, 2)
+        cr.fill()
+        cr.set_source_rgb(*mix(ink, white, .55))
+        for row in range(3):
+            for column in range(7):
+                step = (w - 20 + 3) / 7
+                rounded(cr, x + 10 + column * step, y + h - 33 - row * 11, step - 3, 8, 1.5)
+                if (row, column) == (1, 4):
+                    cr.save()
+                    cr.set_source_rgb(*mix(colours["accent"], white, .55))
+                    cr.fill()
+                    cr.restore()
+                else:
+                    cr.fill()
+    cr.restore()
+    if not colours["dark"]:
+        rounded(cr, x + .5, y + .5, w - 1, h - 1, 2)
+        cr.set_source_rgb(*mix(colours["fg"], colours["bg"], .28))
+        cr.set_line_width(1)
+        cr.stroke()
+
+
+def out(phase):
+    """How far out a sheet is, and how much of it is seen, at a moment of its cycle."""
+    if phase < .72:
+        step, part = divmod(phase / .72 * 6, 1)         # line by line, as they come
+        part = min(1, part * 1.5)
+        return (step + part * part * (3 - 2 * part)) / 6, 1
+    return 1, 1 if phase < .86 else max(0, 1 - (phase - .86) / .12)
+
+
+def _panel(cr, tone, hole, lamp, inks, condition):
+    """A screen, three keys, the light that says how it is, and the window of the ink."""
+    asleep = condition in ("off", "none")
+    rounded(cr, 50, 92, 40, 19, 4)
+    cr.set_source_rgb(*hole)
+    cr.fill()
+    if not asleep:
+        cr.set_source_rgba(*lamp, .9)
+        rounded(cr, 56, 97.5, 20, 2.6, 1.3)
+        cr.fill()
+        cr.set_source_rgba(*lamp, .45)
+        rounded(cr, 56, 103, 13, 2.6, 1.3)
+        cr.fill()
+    cr.set_source_rgb(*tone(.52))
+    for x in (100, 109, 118):
+        cr.arc(x, 101.5, 2.4, 0, 2 * math.pi)
+        cr.fill()
+    if not asleep:
+        shade(cr, 131, 101.5, 11, 11, lamp, .75)
+    cr.set_source_rgb(*(tone(.4) if asleep else mix((1, 1, 1), lamp, .25)))
+    cr.arc(131, 101.5, 2.8, 0, 2 * math.pi)
+    cr.fill()
+
+    # the window of its ink
+    rounded(cr, 176, 91, 54, 26, 5)
+    cr.set_source_rgb(*hole)
+    cr.fill()
+    for i, level in enumerate((.78, .62, .86, .7)):
+        x, empty = 181.5 + i * 11.2, condition == "ink" and i == 1
+        cr.set_source_rgb(*mix(inks, hole, 0 if empty else (.95, .72, .52, .34)[i]))
+        rounded(cr, x, 112.5 - 17 * level, 9, 17 * level, 1.6)
+        cr.fill()
+        if empty:
+            cr.set_source_rgb(*lamp)
+            cr.set_line_width(1.4)
+            rounded(cr, x + .7, 96.2, 7.6, 15.6, 1.6)
+            cr.stroke()
+
+
+def draw_printer(cr, width, height, colours, condition, phase=None):
+    """The printer in the middle of width x height. condition: as lumen_printers.condition, or "none" for one that is
+    still to be added. phase: from 0 to 1, where the sheet of one that prints is; None if nothing moves."""
+    scale = min(width / SIZE[0], height / SIZE[1])
+    cr.save()
+    cr.translate((width - SIZE[0] * scale) / 2, (height - SIZE[1] * scale) / 2)
+    cr.scale(scale, scale)
+    bg, fg, state = colours["bg"], colours["fg"], colour_of(condition, colours)
+    dark, asleep = colours["dark"], condition in ("off", "none")
+
+    if not asleep:
+        shade(cr, 140, 104, 138, 102, state, .5 if dark else .26)
+    cr.push_group()
+    shade(cr, 140, 178, 122, 15, (0, 0, 0), .55 if dark else .32)
+
+    def tone(part):
+        return mix(fg, bg, part)
+    lid, body, low, edge = (tone(n) for n in ((.42, .31, .22, .56) if dark else (.70, .80, .88, .58)))
+    hole = mix((0, 0, 0), bg, .45) if dark else mix((0, 0, 0), fg, .35)
+    lamp, inks = readable(state, hole), readable(colours["accent"], hole)         # they shine on black
+
+    # the paper that waits, behind
+    rounded(cr, 86, 34, 108, 40, 6)
+    cr.set_source(down(34, 40, tone(.24 if dark else .82), tone(.16 if dark else .9)))
+    cr.fill()
+    if condition == "paper":
+        rounded(cr, 95.5, 12.5, 89, 44, 3)
+        cr.set_source_rgb(*state)
+        cr.set_line_width(1.75)
+        cr.set_dash([5, 4])
+        cr.stroke()
+        cr.set_dash([])
+    else:
+        _sheet(cr, colours, 98, 11, 86, 60, False)
+        _sheet(cr, colours, 95, 15, 90, 60, False)
+
+    if condition == "cover":
+        # the lid up, and the glass under it
+        cr.move_to(52, 14)
+        cr.line_to(228, 14)
+        cr.line_to(240, 62)
+        cr.line_to(40, 62)
+        cr.close_path()
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_width(8)
+        cr.set_source(down(14, 48, lid, body))
+        cr.stroke_preserve()
+        cr.fill()
+        rounded(cr, 62, 24, 156, 30, 3)
+        cr.set_source_rgb(*tone(.75 if dark else .3))
+        cr.fill()
+
+    # the body, and the lid of the scanner over it
+    rounded(cr, 36, 62, 208, 108, 15, 13)
+    cr.set_source(down(62, 108, body, low))
+    cr.fill()
+    if condition == "cover":
+        rounded(cr, 36, 62, 208, 20, 10, 4)
+        cr.set_source_rgb(*hole)
+        cr.fill()
+        rounded(cr, 50, 66, 180, 9, 3)
+        cr.set_source_rgb(*mix(lamp, hole, .4))
+        cr.fill()
+    else:
+        rounded(cr, 32, 54, 216, 27, 11, 7)
+        cr.set_source(down(54, 27, lid, body))
+        cr.fill()
+        rounded(cr, 32.5, 54.5, 215, 26, 10.5, 6.5)
+        g = cairo.LinearGradient(0, 54, 0, 70)
+        g.add_color_stop_rgba(0, *edge, 1)
+        g.add_color_stop_rgba(1, *edge, 0)
+        cr.set_source(g)
+        cr.set_line_width(1)
+        cr.stroke()
+        g = cairo.LinearGradient(0, 81, 0, 88)
+        g.add_color_stop_rgba(0, 0, 0, 0, .3)
+        g.add_color_stop_rgba(1, 0, 0, 0, 0)
+        cr.set_source(g)
+        cr.rectangle(36, 81, 208, 7)
+        cr.fill()
+
+    small = scale < .4          # only what can still be told apart
+    if not small:
+        _panel(cr, tone, hole, lamp, inks, condition)
+
+    # where the paper comes out, and the tray it falls on
+    rounded(cr, 74, 126, 132, 17, 5)
+    cr.set_source_rgb(*hole)
+    cr.fill()
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.move_to(82, 145)
+    cr.line_to(198, 145)
+    cr.line_to(209, 175)
+    cr.line_to(71, 175)
+    cr.close_path()
+    cr.set_line_width(6)
+    cr.set_source(down(140, 38, tone(.13 if dark else .95), tone(.36 if dark else .66)))
+    cr.stroke_preserve()
+    cr.fill()
+
+    if condition == "printing":
+        far, seen = out(phase) if phase is not None else (.8, 1)
+        cr.save()
+        cr.rectangle(60, 135, 160, 80)
+        cr.clip()
+        cr.push_group()
+        shade(cr, 140, 137 + 60 * far, 62, 9, (0, 0, 0), .45)
+        _sheet(cr, colours, 91, 135 + 60 * (far - 1), 98, 60, True)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(seen)
+        cr.restore()
+    cr.pop_group_to_source()
+    cr.paint_with_alpha({"off": .42, "none": .8}.get(condition, 1))
+
+    if condition in NEEDS or condition == "fault":
+        cr.arc(247, 60, 23.5, 0, 2 * math.pi)
+        cr.set_source_rgb(*bg)
+        cr.fill()
+        cr.arc(247, 60, 19, 0, 2 * math.pi)
+        cr.set_source_rgb(*state)
+        cr.fill()
+        cr.set_source_rgb(*(bg if contrast(bg, state) > 4 else (1, 1, 1)))
+        cr.translate(236, 49)
+        draw_icon(cr, condition if condition in NEEDS else "alert", 22)
+    cr.restore()
+
+
+# ---- Widgets
+
+def moves():
+    return Gtk.Settings.get_default().get_property("gtk-enable-animations")
+
+
+class Drawing(Gtk.DrawingArea):
+    """Something drawn that may move. It has no window of its own, so what is pressed on it is its button's."""
+
+    def __init__(self, width, height, **properties):
+        super().__init__(width_request=width, height_request=height, **properties)
+        self.set_has_window(False)
+        self.tick, self.begun, self.last = 0, 0, 0
+        self.moving = False
+        self.connect("draw", lambda _w, cr: self.paint(cr, self.get_allocated_width(), self.get_allocated_height()))
+        self.connect("map", lambda *_: self.stir())
+        self.connect("unmap", lambda *_: self.stir(False))
+        settings = Gtk.Settings.get_default()
+        heard = settings.connect("notify::gtk-enable-animations", lambda *_: self.stir())
+        self.connect("destroy", lambda *_: heard and settings.disconnect(heard))
+
+    def move(self, moving):
+        if self.moving != moving:
+            self.moving = moving
+            self.stir()
+
+    def stir(self, seen=True):
+        """Starts or stops the clock: only for what moves and can be seen."""
+        wanted = seen and self.moving and self.get_mapped() and moves()
+        if wanted and not self.tick:
+            self.begun = GLib.get_monotonic_time()
+            self.tick = self.add_tick_callback(self._tick)
+        elif not wanted and self.tick:
+            self.remove_tick_callback(self.tick)
+            self.tick = 0
+        self.queue_draw()
+
+    def _tick(self, _widget, clock):
+        now = clock.get_frame_time()
+        if now - self.last >= FRAME:
+            self.last = now
+            self.queue_draw()
+        return True
+
+    def phase(self, seconds):
+        """Where in a cycle of so many seconds it is, from 0 to 1; None if it does not move."""
+        return (GLib.get_monotonic_time() - self.begun) / 1e6 / seconds % 1 if self.tick else None
+
+
+class PrinterArt(Drawing):
+    def __init__(self, colours, width=SIZE[0], height=SIZE[1]):
+        super().__init__(width, height, halign=Gtk.Align.CENTER)
+        self.colours, self.condition = colours, "none"
+
+    def show_condition(self, condition):
+        if condition != self.condition:
+            self.condition = condition
+            self.queue_draw()
+        self.move(condition == "printing")
+
+    def paint(self, cr, width, height):
+        draw_printer(cr, width, height, self.colours, self.condition, self.phase(CYCLE))
+
+
+class Icon(Drawing):
+    """An icon in the colour the style gives to the text there."""
+
+    def __init__(self, name, size=16):
+        super().__init__(size, size, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.name, self.size = name, size
+
+    def show_icon(self, name):
+        if name != self.name:
+            self.name = name
+            self.queue_draw()
+
+    def paint(self, cr, width, height):
+        context = self.get_style_context()
+        colour = context.get_color(context.get_state())
+        cr.set_source_rgba(colour.red, colour.green, colour.blue, colour.alpha)
+        cr.translate((width - self.size) // 2, (height - self.size) // 2)
+        draw_icon(cr, self.name, self.size)
+
+
+class Dot(Drawing):
+    """The light of a condition, before its words."""
+
+    def __init__(self, colours, size=10):
+        super().__init__(size, size, valign=Gtk.Align.CENTER)
+        self.colours, self.condition = colours, "none"
+
+    def show_condition(self, condition):
+        if condition != self.condition:
+            self.condition = condition
+            self.queue_draw()
+
+    def paint(self, cr, width, height):
+        cr.set_source_rgb(*colour_of(self.condition, self.colours))
+        size = min(width, height)
+        if self.condition in ("off", "none"):       # hollow: it differs without its colour too
+            cr.set_line_width(1.5)
+            cr.arc(width / 2, height / 2, size / 2 - 1.25, 0, 2 * math.pi)
+            cr.stroke()
+        else:
+            cr.arc(width / 2, height / 2, size / 2 - .5, 0, 2 * math.pi)
+            cr.fill()
+
+
+class Bar(Drawing):
+    """That something goes on, not how much is left: the printer does not tell."""
+
+    def __init__(self, colours):
+        super().__init__(60, 4)
+        self.colours = colours
+        self.move(True)
+
+    def paint(self, cr, width, height):
+        rounded(cr, 0, 0, width, height, height / 2)
+        cr.set_source_rgb(*self.colours["line"])
+        cr.fill_preserve()
+        cr.clip()
+        colour, phase = self.colours["mark"], self.phase(SWEEP)
+        if phase is None:
+            cr.set_source_rgba(*colour, .8)
+            cr.paint()
+            return
+        long = max(60, width * .36)
+        x = -long + (width + long) * phase * phase * (3 - 2 * phase)
+        g = cairo.LinearGradient(x, 0, x + long, 0)
+        for at, alpha in ((0, 0), (.35, .9), (.65, 1), (1, 0)):
+            g.add_color_stop_rgba(at, *colour, alpha)
+        cr.set_source(g)
+        cr.paint()
