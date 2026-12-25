@@ -23,7 +23,8 @@ N_ = lambda text: text
 
 # state: idle printing stopped
 Printer = namedtuple("Printer", "name label model uri state reasons message accepting default")
-Found = namedtuple("Found", "label uri kind model driverless")          # kind: network usb other
+# kind: network usb other; queue: the name of the printer set up that it already is, as far as probe() can tell
+Found = namedtuple("Found", "label uri kind model driverless queue", defaults=[None])
 # state: pending held printing stopped; size in bytes; created in seconds since 1970
 Job = namedtuple("Job", "id title printer state reasons size created")
 Option = namedtuple("Option", "key label choices current")              # choices: [(value, label)]
@@ -44,6 +45,10 @@ class PrintError(Exception):
 
 class Cancelled(PrintError):
     """The password dialog was closed: nothing was done."""
+
+
+class NeedsDriver(PrintError):
+    """It cannot be added without one of drivers()."""
 
 
 # ---- Text and names
@@ -381,13 +386,37 @@ def _keys(uri):
     return keys
 
 
+_UUID = r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+
+
+def _noted(connection, name):
+    """The key of the UUID that add() left in the description of a printer; none in others."""
+    try:
+        path = connection.getPPD(name)
+    except cups.IPPError:
+        return set()            # it has no description
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            uuid = re.search(r'^\*LumenUUID: "(%s)"' % _UUID, f.read(), re.M)
+    finally:
+        os.unlink(path)
+    return {("uuid", uuid[1].lower())} if uuid else set()
+
+
 def _set_up():
-    """The keys of the printers there are; none while CUPS does not run."""
+    """{key: name} of the printers there are; none while CUPS does not run."""
+    known = {}
     try:
         with _server() as c:
-            return set().union(*(_keys(p.get("device-uri", "")) for p in _queues(c).values()))
+            for name, p in _queues(c).items():
+                uri = p.get("device-uri", "")
+                keys = _keys(uri)
+                if uri.startswith(("ipp:", "ipps:")) and _service(uri) is None:
+                    keys |= _noted(c, name)     # an address does not say whose it is
+                known.update(dict.fromkeys(keys, name))
     except PrintError:
-        return set()
+        return {}
+    return known
 
 
 def discover(timeout=6):
@@ -418,7 +447,7 @@ def discover(timeout=6):
         uri = "%s://%s._%s._tcp.%s/" % (one["scheme"], quote(name, safe=""), one["scheme"],
                                         quote(one["service_domain"].strip(".") or "local", safe=""))
         keys = _keys(uri) | _keys(one["service_uri"]) | {("uuid", one["txt_uuid"].lower())}
-        if keys & known:
+        if keys & known.keys():
             continue
         formats = one["txt_pdl"].lower().split(",")
         model = one["txt_ty"] or "%(txt_usb_mfg)s %(txt_usb_mdl)s" % one
@@ -455,7 +484,7 @@ def discover_all():
             keys = _keys(_checked_uri(uri)) | _keys(d["uri"])
         except PrintError:
             continue            # also the bare "socket" or "ipp" that say what could be typed
-        if keys & known:
+        if keys & known.keys():
             continue
         model = d.get("make-and-model", "")
         if model in ("", "Unknown"):
@@ -478,7 +507,7 @@ GROUP operation-attributes-tag
 ATTR charset attributes-charset utf-8
 ATTR naturalLanguage attributes-natural-language en
 ATTR uri printer-uri $uri
-ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-and-model,document-format-supported
+ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-and-model,document-format-supported,printer-uuid,media-ready
 }
 """
 
@@ -505,10 +534,21 @@ def _ask(uri, limit=None):
     return None
 
 
+def _all(attributes, name):
+    """The values of an attribute that may have several; ipptool gives one alone without a list."""
+    values = attributes.get(name, [])
+    return [str(v) for v in values] if isinstance(values, list) else [str(values)]
+
+
 def _takes(attributes):
-    formats = attributes.get("document-format-supported", [])
-    formats = [formats] if isinstance(formats, str) else formats
+    formats = _all(attributes, "document-format-supported")
     return any(f in formats for f in DRIVERLESS)
+
+
+def _uuid(attributes):
+    """The printer's UUID, or None."""
+    m = re.fullmatch(r"(?:urn:uuid:)?(%s)" % _UUID, str(attributes.get("printer-uuid", "")))
+    return m[1].lower() if m else None
 
 
 def _open_ports(host, ports):
@@ -569,7 +609,11 @@ def probe(address):
             if said:
                 model = _model(said.get("printer-make-and-model"))
                 label = _clean(said.get("printer-dns-sd-name")) or _clean(said.get("printer-info")) or model or host
-                found.append(Found(label, uri, "network", model, _takes(said)))
+                keys = _keys(uri) | {("uuid", _uuid(said)),
+                                     ("service", str(said.get("printer-dns-sd-name", "")).lower())}
+                known = _set_up()
+                queue = next((known[k] for k in keys if k in known), None)
+                found.append(Found(label, uri, "network", model, _takes(said), queue))
                 break
     if not any(f.driverless for f in found):
         if 9100 in ports and wanted[0] != 9100:
@@ -601,6 +645,26 @@ def _where():
     return ["-h", "%s:%d" % (server, cups.getPort())] if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", server) else []
 
 
+def _with_loaded_paper(ppd, ready):
+    """The description with a paper that is in the printer as its default. Many come from the factory with A4 as theirs,
+    whatever is loaded, and would cut or refuse each page. ready: names like na_letter_8.5x11in."""
+    default = re.search(r"^\*DefaultPageSize:\s*(\S+)", ppd, re.M)
+    offered = [(name, float(w), float(h)) for name, w, h in re.findall(
+        r'^\*PaperDimension\s+([^\s/:]+)[^:\n]*:\s*"(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)"', ppd, re.M)]
+    loaded = []
+    for media in ready:
+        size = re.search(r"_(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)(in|mm)$", media)
+        if size:
+            w, h = (float(n) * (72 if size[3] == "in" else 72 / 25.4) for n in size.groups()[:2])
+            # the one with margins first: "Letter" before "Letter.Borderless"
+            loaded += sorted((name for name, x, y in offered if abs(x - w) < 1.5 and abs(y - h) < 1.5),
+                             key=lambda name: "." in name)
+    if not default or not loaded or default[1] in loaded:
+        return ppd
+    return re.sub(r"^(\*Default(?:PageSize|PageRegion|ImageableArea|PaperDimension):\s*)\S+",
+                  lambda m: m[1] + loaded[0], ppd, flags=re.M)
+
+
 def _describe(uri):
     """The description CUPS needs of a printer without a driver, a PPD that cups-filters makes of what it says.
 
@@ -612,31 +676,42 @@ def _describe(uri):
     if said is None:
         raise PrintError(silent)
     if not _takes(said):
-        raise PrintError(unfit)
+        raise NeedsDriver(unfit)
     status, ppd, _err = _run(["driverless", _checked_uri(said["printer-uri"])], DESCRIBE_LIMIT)
     if status is None:
         raise PrintError(silent)
     # a printer could have put there a command for foomatic-rip to run (CVE-2024-47177): this kind never has one
     if status != 0 or not ppd.startswith("*PPD-Adobe") or re.search(r"^\s*\*\s*Foomatic", ppd, re.M | re.I):
-        raise PrintError(unfit)
+        raise NeedsDriver(unfit)
+    ppd = _with_loaded_paper(ppd, _all(said, "media-ready"))
+    if _uuid(said):         # to know it again when it is found by another address
+        ppd = ppd.rstrip("\n") + '\n*LumenUUID: "%s"\n' % _uuid(said)
     return ppd
 
 
-def add(found, label=None, driver=None):
+def add(found, label=None, driver=None, wanted=lambda: True):
     """Set up a printer that was found, without a driver or with one of drivers(); the name of its queue. An
-    administrator's. It never touches a queue there is already."""
+    administrator's. It never touches a queue there is already. wanted: asked before the password, as the printer may
+    have taken long to answer; if it says no, Cancelled."""
     uri = _checked_uri(found.uri)
     label = _clean(label or found.label) or _("Printer")
     if driver is None:
         if not uri.startswith(("ipp:", "ipps:")):
-            raise PrintError(_("This printer needs a driver: choose its maker and model."))
-        ppd = _describe(uri)            # before the password: it may not answer
+            raise NeedsDriver(_("This printer needs a driver: choose its maker and model."))
+        try:
+            ppd = _describe(uri)        # before the password: it may not answer
+        except PrintError:
+            if wanted():
+                raise
+            raise Cancelled(_("Nothing was changed.")) from None
     elif not re.fullmatch(r"(?!-)[^\x00-\x20\x7f][^\x00-\x1f\x7f]{0,900}", driver):
         raise PrintError(_("There is no such driver."))
     with _server() as c:
         before = c.getPrinters()
         first = _default(c, before) is None
     name = _queue_name(label, before)
+    if not wanted():
+        raise Cancelled(_("Nothing was changed."))
     with tempfile.NamedTemporaryFile("w", prefix="lumen-print-", suffix=".ppd", encoding="utf-8") as f:
         if driver is None:
             f.write(ppd)

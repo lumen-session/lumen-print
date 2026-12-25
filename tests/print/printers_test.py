@@ -1,7 +1,7 @@
 """lumen_printers against a private CUPS and printers that are programs. Run by cups.sh, which makes them:
 
     tests/print/cups.sh python3 tests/print/printers_test.py [CLASS...]"""
-import collections, json, os, plistlib, re, socket, subprocess, sys, threading, time, unittest
+import collections, json, os, plistlib, re, socket, struct, subprocess, sys, threading, time, unittest
 from unittest import mock
 
 WORK = os.environ.get("LUMEN_TEST_DIR", "")
@@ -152,6 +152,43 @@ class Adding(Case):
         self.assertEqual((p.model, len(asked())), ("Acme Jet 100", 1))      # one password
         self.assertTrue(cups.Connection().getPPD(name))
 
+    def test_the_paper_that_is_loaded_is_the_default(self):
+        # as a Brother DCP-T510W: A4 is its default, whatever is in the tray
+        subprocess.run(["ipptool", "--ippserver", path("tmp/said"), JET, "get-printer-attributes.test"], check=True,
+                       stdout=subprocess.DEVNULL)
+        with open(path("tmp/said")) as f:
+            said = f.read()
+        said = re.sub(r"(ATTR keyword media-default ).*", r'\1"iso_a4_210x297mm"', said)
+        said = re.sub(r"(ATTR keyword media-ready ).*", r'\1"iso_a5_148x210mm"', said)
+        write("tmp/said", said)
+        port = closed_port()
+        os.makedirs(path("printer2"), exist_ok=True)
+        with open(path("out/printer2"), "w") as log:
+            p = subprocess.Popen([lp._tool("ippeveprinter"), "-r", "off", "-n", "localhost", "-p", str(port), "-k", "-vv",
+                                  "-d", path("printer2"), "-a", path("tmp/said"), "Acme Jet 200"],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        uri = "ipp://localhost:%d/ipp/print" % port
+        until(lambda: lp._ask(uri))
+        name = lp.add(self.found(uri))
+        self.assertEqual({o.key: o.current for o in lp.options(name)}["PageSize"], "A5")
+        number = lp.test_page(name)
+        until(lambda: self.job(number) is None, 40)
+        printed, = os.listdir(path("printer2"))
+        with open(path("printer2/" + printed), "rb") as f:
+            head = f.read(44)
+        self.assertEqual(head[:8], b"UNIRAST\0")
+        wide, high, dots = struct.unpack(">3I", head[24:36])
+        self.assertEqual([round(n / dots * 25.4) for n in (wide, high)], [148, 210])       # A5, in mm
+
+    def test_who_leaves_is_not_asked_for_the_password(self):
+        with self.assertRaises(lp.Cancelled):
+            lp.add(self.found(), wanted=lambda: False)
+        with self.assertRaises(lp.Cancelled):       # nor told that it did not answer
+            lp.add(self.found("ipp://127.0.0.1:%d/ipp/print" % closed_port()), wanted=lambda: False)
+        self.assertEqual((asked(), lp.printers()), ([], []))
+
     def test_with_a_driver(self):
         chosen = dict((label, i) for i, label in lp.drivers("generic postscript"))["Generic PostScript Printer"]
         name = lp.add(self.found("socket://127.0.0.1:%d" % closed_port(), "Laser", False), "In the office", chosen)
@@ -210,6 +247,8 @@ class Adding(Case):
             return 0, '*PPD-Adobe: "4.3"\n*FoomaticRIPCommandLine: "touch /tmp/x"\n', ""
         with mock.patch.object(lp, "_run", run):
             self.says("needs a driver", lp.add, self.found())
+            with self.assertRaises(lp.NeedsDriver):
+                lp.add(self.found())
         self.assertEqual(asked(), [])
 
     def test_the_password_dialog(self):
@@ -330,6 +369,26 @@ sys.exit(%d)
             lp.add(self.found(uri), driver=GENERIC)
         self.assertEqual(there(), [])
         self.assertTrue(lp._keys("dnssd://By%20name._ipp._tcp.local/") & lp._keys("ipp://By%20name._ipp._tcp.local/"))
+
+    def test_one_added_by_its_address_is_known_by_another(self):
+        port = int(JET.split(":")[2].split("/")[0])
+        uuid = cups.Connection("localhost", port).getPrinterAttributes(uri=JET)["printer-uuid"].removeprefix("urn:uuid:")
+        self.network(self.service("Acme Jet 100", "jet.local", uuid=uuid), self.service("Other", "o.local"))
+        host = JET.split("/")[2]
+        by_ip = "ipp://127.0.0.1:%d/ipp/print" % port
+        self.assertIsNone(lp.probe(host)[0].queue)
+        name = lp.add(self.found(by_ip))
+        self.assertEqual([f.label for f in lp.discover(1)], ["Other"])
+        write("devices", "Device: uri = dnssd://Acme%%20Jet%%20100._ipp._tcp.local/?uuid=%s\n        class = network\n"
+              "        info = Acme Jet 100\n" % uuid)
+        self.assertEqual(lp.discover_all(), [])
+        self.assertEqual([lp.probe(a)[0].queue for a in (host, by_ip)], [name, name])
+        lp.remove(name)
+        # and one set up from the network, when its address is typed
+        name = lp.add(self.found("ipp://Acme%20Jet%20100._ipp._tcp.local/"), driver=GENERIC)
+        ask = lp._ask           # this printer does not say its name there, as others do
+        with mock.patch.object(lp, "_ask", lambda *a: {**ask(*a), "printer-dns-sd-name": "Acme Jet 100"}):
+            self.assertEqual(lp.probe(host)[0].queue, name)
 
     def test_a_queue_made_for_a_while_is_not_one_set_up(self):
         lp.add(self.found())
@@ -596,6 +655,16 @@ class Words(unittest.TestCase):
                                      ("stopped", ["resources-are-not-ready"], "It failed. It will be tried again"),
                                      ("held", ["cups-held-for-authentication"], "Waiting for a password")):
             self.assertEqual(lp.job_text(WAITING._replace(state=state, reasons=reasons)), text)
+
+    def test_the_paper_that_is_loaded(self):
+        ppd = "".join("*Default%s: A4\n" % k for k in ("PageSize", "PageRegion", "ImageableArea", "PaperDimension")) + \
+            '*DefaultDuplex: None\n*PaperDimension A4: "595.27 841.88"\n' \
+            '*PaperDimension Letter.Borderless/L: "612 792"\n*PaperDimension Letter/US Letter: "612 792"\n'
+        letter = ppd.replace(": A4\n", ": Letter\n")
+        for ready, want in ((["na_letter_8.5x11in"], letter), (["na_legal_8.5x14in", "na_letter_8.5x11in"], letter),
+                            (["na_letter_8.5x11in", "iso_a4_210x297mm"], ppd), ([], ppd), (["odd", "x_0x0mm"], ppd)):
+            self.assertEqual(lp._with_loaded_paper(ppd, ready), want, ready)
+        self.assertEqual(lp._with_loaded_paper("odd", ["na_letter_8.5x11in"]), "odd")
 
     def test_what_a_printer_calls_its_choices(self):
         # as cups-filters describes a Brother DCP-T510W; its UTF-8 comes read as Latin-1

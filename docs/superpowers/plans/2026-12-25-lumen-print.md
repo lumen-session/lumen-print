@@ -15,11 +15,12 @@ and calls it from threads. Layout, meson, tests and CI are those of `components/
 ## Interface of `lumen_printers`
 ```python
 Printer = namedtuple("Printer", "name label model uri state reasons message accepting default")  # state: idle printing stopped
-Found   = namedtuple("Found", "label uri kind model driverless")        # kind: network usb other
+Found   = namedtuple("Found", "label uri kind model driverless queue")  # kind: network usb other; queue: set up as it, or None
 Job     = namedtuple("Job", "id title printer state reasons size created")  # state: pending held printing stopped
 Option  = namedtuple("Option", "key label choices current")             # choices: [(value, label)]
 class PrintError(Exception): ...        # str() is what to show the user
 class Cancelled(PrintError): ...        # the password dialog was closed
+class NeedsDriver(PrintError): ...      # it cannot be added without one of drivers()
 def server_state() -> str               # "running" "stopped" "missing"
 def install_server() / start_server() -> None                       # administrator's
 def printers() -> list[Printer];  def jobs() -> list[Job]            # jobs: this user's, unfinished
@@ -28,7 +29,8 @@ def discover(timeout=6) -> list[Found]          # no password; without those alr
 def discover_all() -> list[Found]               # administrator's: lpinfo -v
 def probe(address) -> list[Found]               # what answers at a host, IP or ipp:// address
 def drivers(words) -> list[tuple[str, str]]     # (id, label) of CUPS's drivers that match
-def add(found, label=None, driver=None) -> str  # the queue's name; driverless if driver is None. administrator's
+def add(found, label=None, driver=None, wanted=lambda: True) -> str  # the queue's name; driverless if driver is None.
+                                                # administrator's; wanted() is asked before the password
 def remove(name) / resume_printer(name) -> None                     # administrator's
 def set_default(name) -> None;    def test_page(name) -> int
 def options(name) -> list[Option];  def set_options(name, {key: value}) -> None
