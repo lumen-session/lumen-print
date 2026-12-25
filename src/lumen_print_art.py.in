@@ -448,9 +448,10 @@ def draw_printer(cr, width, height, colours, condition, phase=None):
         cr.arc(247, 60, 19, 0, 2 * math.pi)
         cr.set_source_rgb(*state)
         cr.fill()
-        cr.set_source_rgb(*(bg if contrast(bg, state) > 4 else (1, 1, 1)))
-        cr.translate(236, 49)
-        draw_icon(cr, condition if condition in NEEDS else "alert", 22)
+        if not small:
+            cr.set_source_rgb(*(bg if contrast(bg, state) > 4 else (1, 1, 1)))
+            cr.translate(236, 49)
+            draw_icon(cr, condition if condition in NEEDS else "alert", 22)
     cr.restore()
 
 
