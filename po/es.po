@@ -518,3 +518,12 @@ msgstr "Para una que está en la red y no aparece."
 
 msgid "No printer is set up yet"
 msgstr "Todavía no hay ninguna impresora"
+
+msgid "Long edge"
+msgstr "Borde largo"
+
+msgid "Short edge"
+msgstr "Borde corto"
+
+msgid "This printer has nothing to choose."
+msgstr "Esta impresora no tiene nada que elegir."

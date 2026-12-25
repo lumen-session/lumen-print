@@ -4,8 +4,8 @@ user, and Cancelled when the password dialog was closed.
 
 What a printer says of itself (names, addresses, states) comes from the network: it is cleaned before it is shown,
 checked before it is used, and only ever given to a program as one argument of a list."""
-import contextlib, functools, gettext, importlib, ipaddress, os, plistlib, re, shutil, socket, subprocess, tempfile, time
-import unicodedata
+import contextlib, functools, gettext, importlib, ipaddress, os, plistlib, re, shutil, socket, subprocess, tempfile, threading
+import time, unicodedata
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, unquote, urlsplit
@@ -100,11 +100,36 @@ def _needed(name):
     return path
 
 
-def _run(args, limit, text=None):
+class Stop:
+    """Ends at once the questions it was given to, and lets no other begin: who asked has gone."""
+
+    def __init__(self):
+        self._lock, self._running, self.stopped = threading.Lock(), set(), False
+
+    def now(self):
+        with self._lock:
+            self.stopped = True
+            for p in self._running:
+                p.kill()
+
+    def _begun(self, p):
+        with self._lock:
+            self._running.add(p)
+            if self.stopped:
+                p.kill()
+
+    def _ended(self, p):
+        with self._lock:
+            self._running.discard(p)
+
+
+def _run(args, limit, text=None, stop=None):
     """(exit status, output, errors) of a program; status None if it had to be stopped after limit seconds. It has no
-    terminal where it could ask for a password."""
+    terminal where it could ask for a password. stop: a Stop that may end it before."""
     p = subprocess.Popen([_needed(args[0])] + args[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=True, env=dict(os.environ, LC_ALL="C.UTF-8"))
+    if stop:
+        stop._begun(p)
     try:
         out, err = p.communicate(text, limit)
         status = p.returncode
@@ -112,6 +137,9 @@ def _run(args, limit, text=None):
         p.kill()
         out, err = p.communicate()
         status = None
+    finally:
+        if stop:
+            stop._ended(p)
     return status, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
 
@@ -301,15 +329,16 @@ def _existing(connection, name):
 # RFC 8011's and CUPS's printer-state-reasons that matter to a person, the worst first, and what they come to: see
 # condition()
 _REASONS = (
-    ("media-jam", N_("Paper jam"), "paper"), ("media-empty", N_("Out of paper"), "paper"),
+    ("media-jam", N_("Paper jam"), "attention"), ("media-empty", N_("Out of paper"), "paper"),
     ("media-needed", N_("It needs other paper"), "paper"),
     ("cover-open", N_("The cover is open"), "cover"), ("door-open", N_("A door is open"), "cover"),
     ("interlock-open", N_("A door is open"), "cover"),
-    ("input-tray-missing", N_("The paper tray is missing"), "paper"),
-    ("output-tray-missing", N_("The output tray is missing"), "paper"),
-    ("output-area-full", N_("The output tray is full"), "paper"), ("toner-empty", N_("Out of toner"), "ink"),
+    ("input-tray-missing", N_("The paper tray is missing"), "attention"),
+    ("output-tray-missing", N_("The output tray is missing"), "attention"),
+    ("output-area-full", N_("The output tray is full"), "attention"),
+    ("toner-empty", N_("Out of toner"), "ink"),
     ("marker-supply-empty", N_("Out of ink or toner"), "ink"),
-    ("marker-waste-full", N_("The waste ink box is full"), "ink"),
+    ("marker-waste-full", N_("The waste ink box is full"), "attention"),
     ("offline", N_("Off or not answering"), "off"), ("shutdown", N_("Off or not answering"), "off"),
     ("timed-out", N_("Off or not answering"), "off"),
     ("connecting-to-device", N_("Connecting to the printer"), None),
@@ -377,7 +406,7 @@ def state_text(printer):
 
 def condition(printer):
     """How it is in one word, for a drawing or a colour: ready, printing, off, fault, or what it needs somebody for:
-    paper, ink, cover."""
+    paper, ink, cover, or attention for anything else, that its words say."""
     return _how(printer)[0]
 
 
@@ -548,10 +577,10 @@ ATTR keyword requested-attributes printer-info,printer-dns-sd-name,printer-make-
 """
 
 
-def _reply(uri, version, limit):
+def _reply(uri, version, limit, stop=None):
     """What came back from the printer at an IPP address, as ipptool says it; None if nothing did in time."""
     _status, out, _err = _run(["ipptool", "-T", str(int(limit) + 1), "-V", version, "-X", uri, "/dev/stdin"], limit,
-                              _QUESTION)
+                              _QUESTION, stop)
     try:
         answer = plistlib.loads(out.encode())["Tests"][0]
         return answer if answer["StatusCode"] else None
@@ -582,10 +611,10 @@ def _ask(uri, limit=None):
     return None
 
 
-def health(printer):
+def health(printer, stop=None):
     """What a printer says of itself now, as state reasons: CUPS knows only how it was the last time it printed.
     ["offline"] if it does not answer, None if it is not to be asked: only driverless ones can say it, and one that
-    prints is left alone, as some take one connection at a time. It only reads."""
+    prints is left alone, as some take one connection at a time. It only reads. stop: a Stop, for who may leave before the answer."""
     uri = _plain(printer.uri)
     if printer.state != "idle" or not printer.accepting or not uri.startswith(("ipp:", "ipps:")):
         return None
@@ -593,7 +622,9 @@ def health(printer):
     try:
         for version in ("2.0", "1.1"):
             left = end - time.monotonic()
-            answer = _reply(_checked_uri(uri), version, left) if left > 0 else None
+            if stop and stop.stopped:
+                return None
+            answer = _reply(_checked_uri(uri), version, left, stop) if left > 0 else None
             if answer:
                 with contextlib.suppress(KeyError, TypeError, AttributeError):
                     return [_clean(r) for r in _all(_said(answer), "printer-state-reasons") if r != "none"]
@@ -863,6 +894,15 @@ _CHOICES = {
                    "PhotographicHighGloss": N_("Photo paper, very glossy"),
                    "PhotographicSatin": N_("Photo paper, satin"),
                    "PhotographicSemiGloss": N_("Photo paper, semi-gloss"), "Other": N_("Other")}}
+
+
+_BRIEF = {"DuplexNoTumble": N_("Long edge"), "DuplexTumble": N_("Short edge")}
+
+
+def brief(value, label):
+    """The label of a choice for where there is little room and what is chosen among is said beside it: what tells it
+    from the others."""
+    return _(_BRIEF[value]) if value in _BRIEF else label
 
 
 def _choice_label(option, value, text):

@@ -488,6 +488,27 @@ sys.exit(%d)
             self.assertEqual(lp.health(IDLE._replace(uri="ipp://127.0.0.1:%d/" % mute.getsockname()[1])), ["offline"])
             self.assertLess(time.monotonic() - begun, 3)
 
+    def test_who_leaves_stops_the_question(self):
+        with socket.create_server(("127.0.0.1", 0)) as mute:
+            stop, said = lp.Stop(), []
+            p = IDLE._replace(uri="ipp://127.0.0.1:%d/ipp/print" % mute.getsockname()[1])
+            t = threading.Thread(target=lambda: said.append(lp.health(p, stop)))
+            t.start()
+            mute.settimeout(5)
+            asking, _who = mute.accept()
+            with asking:
+                begun = time.monotonic()
+                stop.now()
+                asking.settimeout(3)
+                while asking.recv(65536):       # until it hangs up, whatever it had said
+                    pass
+                t.join(3)
+                self.assertFalse(t.is_alive())
+                self.assertLess(time.monotonic() - begun, 2)
+            mute.settimeout(.5)
+            self.assertRaises(TimeoutError, mute.accept)        # nor does it ask in another way
+            self.assertIsNone(lp.health(p, stop))
+
     def test_drivers(self):
         got = lp.drivers("  GENERIC pcl ")
         self.assertTrue(got)
@@ -679,7 +700,11 @@ class Words(unittest.TestCase):
         for state, reasons, message, accepting, word in (
                 ("idle", [], "", True, "ready"), ("printing", [], "", True, "printing"),
                 ("idle", ["marker-supply-low-warning"], "", True, "ready"),
-                ("idle", ["media-empty-error"], "", True, "paper"), ("printing", ["media-jam"], "", True, "paper"),
+                ("idle", ["media-empty-error"], "", True, "paper"), ("printing", ["media-jam"], "", True, "attention"),
+                ("idle", ["output-area-full"], "", True, "attention"),
+                ("idle", ["input-tray-missing"], "", True, "attention"),
+                ("idle", ["marker-waste-full"], "", True, "attention"),
+                ("idle", ["media-needed"], "", True, "paper"),
                 ("printing", ["marker-supply-empty"], "", True, "ink"), ("idle", ["door-open"], "", True, "cover"),
                 ("idle", ["offline"], "", True, "off"),
                 ("printing", [], "The printer is not responding.", True, "off"),
@@ -722,6 +747,11 @@ class Words(unittest.TestCase):
                             (["na_letter_8.5x11in", "iso_a4_210x297mm"], ppd), ([], ppd), (["odd", "x_0x0mm"], ppd)):
             self.assertEqual(lp._with_loaded_paper(ppd, ready), want, ready)
         self.assertEqual(lp._with_loaded_paper("odd", ["na_letter_8.5x11in"]), "odd")
+
+    def test_the_two_edges_are_told_apart_in_few_letters(self):
+        whole = {v: lp._choice_label("Two sides", v, "") for v in ("None", "DuplexNoTumble", "DuplexTumble")}
+        self.assertEqual([lp.brief(v, label) for v, label in whole.items()], ["One side", "Long edge", "Short edge"])
+        self.assertEqual(lp.brief("Letter.Borderless", "Letter, no margins"), "Letter, no margins")
 
     def test_what_a_printer_calls_its_choices(self):
         # as cups-filters describes a Brother DCP-T510W; its UTF-8 comes read as Latin-1
