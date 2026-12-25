@@ -193,8 +193,18 @@ msgid "needs a driver"
 msgstr "necesita un controlador"
 
 #, python-format
-msgid "“%s” is an older printer and needs a driver. Look for its maker and model; if it is not there, one of a similar model often works."
-msgstr "«%s» es una impresora más antigua y necesita un controlador. Busca su marca y modelo; si no está, suele servir el de un modelo parecido."
+msgid "already set up as “%s”"
+msgstr "ya configurada como «%s»"
+
+msgid "It is not known: CUPS could not say."
+msgstr "No se sabe: CUPS no pudo decirlo."
+
+msgid "The printing service does not answer. What is shown here may be old."
+msgstr "El servicio de impresión no responde. Lo que se ve aquí puede ser antiguo."
+
+#, python-format
+msgid "“%s” needs a driver. Look for its maker and model; if it is not there, one of a similar model often works."
+msgstr "«%s» necesita un controlador. Busca su marca y modelo; si no está, suele servir el de un modelo parecido."
 
 #, python-format
 msgid "“%s” is ready to use."

@@ -17,6 +17,7 @@ from lumen_theme import theme
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
 EVERY = 4           # seconds between looks at the printers and the queue
 TYPING = 300        # ms without a key before the drivers are searched
+LATE = 10           # seconds without an answer from CUPS before saying so
 SHOWN = 8000        # ms good news stays; what went wrong stays until closed
 CSS = """
 .print, .print viewport { background: %(bg)s; color: %(fg)s; }
@@ -114,6 +115,47 @@ def wide(child, *after, spacing=8):
     return b
 
 
+class Presses:
+    """Drops the second click of a double click, and a key that is kept down, on any button of the program. By then the
+    first may have put another button under the pointer, or given it the keyboard: the next document's Cancel."""
+
+    def __init__(self):
+        self.last, self.down = None, set()
+
+    def guard(self, window):
+        gesture = window.presses = Gtk.GestureMultiPress(widget=window, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        gesture.connect("pressed", self._clicked)
+        window.connect("key-press-event", self._key)
+        window.connect("key-release-event", lambda _w, event: self.down.discard(event.hardware_keycode) and False)
+        window.connect("focus-out-event", lambda *_: self.down.clear())
+
+    def _soon(self, now, x=0, y=0):
+        """Whether it comes right after the one before, and in its place."""
+        limit = max(400, Gtk.Settings.get_default().get_property("gtk-double-click-time"))
+        before, self.last = self.last, (now, x, y)
+        return (before is not None and 0 <= now - before[0] < limit and abs(x - before[1]) < 20
+                and abs(y - before[2]) < 20)
+
+    def _clicked(self, gesture, _times, _x, _y):
+        event = Gtk.get_current_event()
+        if event is None:
+            return
+        _ok, x, y = event.get_root_coords()
+        on = Gtk.get_event_widget(event)
+        if self._soon(event.get_time(), x, y) and on and (isinstance(on, Gtk.Button) or on.get_ancestor(Gtk.Button)):
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def _key(self, window, event):
+        if event.keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter, Gdk.KEY_space, Gdk.KEY_KP_Space):
+            return False
+        kept, soon = event.hardware_keycode in self.down, self._soon(event.time)
+        self.down.add(event.hardware_keycode)
+        return (kept or soon) and isinstance(window.get_focus(), Gtk.Button)
+
+
+presses = Presses()
+
+
 def printer_name(p):
     return one_line(p.label) or one_line(p.name)
 
@@ -150,12 +192,13 @@ class Look:
 
     def __init__(self, done):
         self.done, self.busy, self.next, self.closed = done, False, None, False
+        self.since = 0          # when what it waits for was asked
 
     def ask(self, call):
         if self.busy:
             self.next = call
             return
-        self.busy = True
+        self.busy, self.since = True, time.monotonic()
         threading.Thread(target=self._work, args=(call,), daemon=True).start()
 
     def _work(self, call):
@@ -273,13 +316,13 @@ class PrinterLine(Gtk.Box):
         show_if(self.detail, bool(self.detail.get_text()))
         show_if(self.badge, p.default)
         show_if(self.default, not p.default)
-        show_if(self.resume, p.state == "stopped")
+        show_if(self.resume, p.state == "stopped" or not p.accepting)
         show_if(self.warning, p.state == "stopped" or not p.accepting)
         for b in (self.test, self.options, self.default, self.resume, self.remove_):
             b.get_accessible().set_name("%s: %s" % (b.get_label(), name))
 
     def _test(self):
-        said = _("A test page was sent to “%s”.") % printer_name(self.printer)
+        said = _("A test page was sent to “%s”.") % self.owner.which(self.printer)
         self.owner.act(("printer", self.name), lambda: cups.test_page(self.name), lambda _job: self.owner.notice(said))
 
     def _resume(self):
@@ -309,6 +352,7 @@ class FoundLine(Gtk.Box):
         kind = {"network": _("On the network"), "usb": _("By USB")}.get(f.kind, "")
         say(self.detail, " · ".join(t for t in (kind, model if model != name else "",
                                                 "" if f.driverless else _("needs a driver"),
+                                                _("already set up as “%s”") % one_line(f.queue) if f.queue else "",
                                                 one_line(f.uri) if twin else "") if t))
         self.button.get_accessible().set_name("%s: %s" % (self.button.get_label(), name))
 
@@ -362,6 +406,7 @@ class Sheet(Gtk.Dialog):
             self.set_size_request(width, -1)
             self.set_resizable(False)       # as tall as what it says, also when that changes
         self.focus = Focus(self)
+        presses.guard(self)
         self.body = self.get_content_area()
         self.body.set_spacing(12)
         self.body.set_border_width(16)
@@ -402,7 +447,7 @@ class Sheet(Gtk.Dialog):
 class RemoveSheet(Sheet):
     def __init__(self, window, printer):
         super().__init__(window, _("Remove the printer"))
-        name = printer_name(printer)
+        name = window.which(printer)
         key = ("printer", printer.name)
         self.body.pack_start(label(_("Remove “%s”?") % name, "name", wrap=True), False, False, 0)
         self.body.pack_start(label(_("What it still had to print is cancelled. You can add it again later."), wrap=True),
@@ -426,7 +471,7 @@ class OptionsSheet(Sheet):
     """What the printer lets choose. Only what was changed is written."""
 
     def __init__(self, window, printer):
-        super().__init__(window, _("Options of “%s”") % printer_name(printer))
+        super().__init__(window, _("Options of “%s”") % window.which(printer))
         self.name, self.key, self.combos = printer.name, ("options", printer.name), {}
         self.grid = Gtk.Grid(row_spacing=10, column_spacing=16)
         self.wait = box(Gtk.Spinner(active=True), label(_("Asking the printer…")))
@@ -524,13 +569,13 @@ class AddressSheet(Sheet):
 
 
 class DriverSheet(Sheet):
-    """For a printer that does not say how to print on it: its driver, among those CUPS has."""
+    """For a printer that does not say well how to print on it: its driver, among those CUPS has."""
 
     def __init__(self, window, found):
         super().__init__(window, _("Choose the driver"), 560, 460)
         self.found, self.timer, self.first = found, 0, True
-        self.body.pack_start(label(_("“%s” is an older printer and needs a driver. Look for its maker and model; if it is "
-                                     "not there, one of a similar model often works.") % found_name(found), wrap=True),
+        self.body.pack_start(label(_("“%s” needs a driver. Look for its maker and model; if it is not there, one of a "
+                                     "similar model often works.") % found_name(found), wrap=True),
                              False, False, 0)
         self.entry = Gtk.SearchEntry(placeholder_text=_("Maker and model"), text=one_line(found.model or found.label))
         self.entry.connect("changed", self._typed)
@@ -626,6 +671,7 @@ class Printers(Gtk.Window):
         self.found_problem = ""
         self.notice_timer = 0
         self.focus = Focus(self)
+        presses.guard(self)
         self.state = Look(self._looked)
         self.nearby = Look(self._found)
 
@@ -685,8 +731,8 @@ class Printers(Gtk.Window):
                 page.pack_start(w, False, False, 0)
             return card
         self.printer_lines = Lines(lambda name: PrinterLine(self, name))
-        self.no_printers = section(_("Set up"), self.printer_lines, label(
-            _("No printer is set up yet. Add one of those found nearby, below."), wrap=True))
+        self.printers_text, self.jobs_text = label(wrap=True), label(wrap=True)
+        self.no_printers = section(_("Set up"), self.printer_lines, self.printers_text)
         self.found_lines = Lines(lambda uri: FoundLine(self, uri))
         self.found_text = label(wrap=True)
         self.found_spinner = Gtk.Spinner()
@@ -701,8 +747,7 @@ class Printers(Gtk.Window):
         more.set_margin_bottom(16)
         page.pack_start(more, False, False, 0)
         self.job_lines = Lines(lambda ident: JobLine(self, ident))
-        self.no_jobs = section(_("Queue"), self.job_lines, label(
-            _("Nothing is waiting to be printed. What you print from any program shows here."), wrap=True))
+        self.no_jobs = section(_("Queue"), self.job_lines, self.jobs_text)
         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.scroll.add(page)
         page.set_focus_vadjustment(self.scroll.get_vadjustment())      # Tab brings what it reaches into view
@@ -760,9 +805,12 @@ class Printers(Gtk.Window):
         def back(answer, error):
             del self.busy[key]
             if self.closing:
-                if not self.busy:
-                    self.destroy()
-                return
+                if error is None or isinstance(error, cups.Cancelled):
+                    if not self.busy:
+                        self.destroy()
+                    return
+                self.closing = False        # it comes back to say what went wrong
+                self.present()
             self.refresh(again=True)
             try:
                 if error is None:
@@ -775,16 +823,32 @@ class Printers(Gtk.Window):
         threading.Thread(target=work, daemon=True).start()
 
     def add_printer(self, found, driver, sheet):
-        def done(_name):
+        def wanted():
+            """In a thread. The printer may take long to answer: who left meanwhile is not asked for the password."""
+            return not self.closing and not (sheet and sheet.gone)
+
+        def add():
+            try:
+                return cups.add(found, driver=driver, wanted=wanted)
+            except cups.NeedsDriver:
+                if driver is not None:
+                    raise
+                return None
+
+        def done(name):
             if sheet and not sheet.gone:
                 sheet.destroy()
+            if name is None:            # it said it needs no driver, and it does
+                DriverSheet(self, found)
+                return
             self.near = [f for f in self.near if f.uri != found.uri]
-            self.deep = [f for f in self.deep if f.uri != found.uri]
+            # the deeper search may know it by another address
+            self.deep = [f for f in self.deep if f.uri != found.uri and not (
+                f.kind == found.kind == "network" and found_name(f) == found_name(found))]
             self.show_found()
             self.search()
             self.notice(_("“%s” is ready to use.") % found_name(found))
-        self.act(("add", found.uri), lambda: cups.add(found, driver=driver), done, sheet.fail if sheet else None,
-                 admin=True)
+        self.act(("add", found.uri), add, done, sheet.fail if sheet else None, admin=True)
 
     def _fix_server(self):
         fix = cups.install_server if self.server == "missing" else cups.start_server
@@ -792,9 +856,10 @@ class Printers(Gtk.Window):
 
     def _search_deeper(self):
         def done(found):
+            before = set(self.found_lines.lines)
             self.deep = list(found)
             self.show_found()
-            if not self.found_lines.lines:
+            if not set(self.found_lines.lines) - before:
                 self.notice(_("The deeper search found no other printer."))
         self.act(("deep",), cups.discover_all, done, admin=True)
 
@@ -807,6 +872,8 @@ class Printers(Gtk.Window):
 
     def _tick(self):
         if not self.closing:
+            if self.state.busy and time.monotonic() - self.state.since > LATE:
+                self.troubled(_("The printing service does not answer. What is shown here may be old."))
             self.refresh()
         return True
 
@@ -824,14 +891,25 @@ class Printers(Gtk.Window):
                 raise
             return state, [], []
 
+    def troubled(self, text):
+        """Says it once, not every few seconds."""
+        if self.trouble != text:
+            self.trouble = text
+            self.fail(text)
+
+    def which(self, p):
+        """The name of a printer, with its queue's if another is called the same."""
+        name = printer_name(p)
+        twins = repeated(printer_name(q) for q in self.printers or [])
+        return "%s (%s)" % (name, one_line(p.name)) if name in twins else name
+
     def _looked(self, answer, error):
         if error is not None:
-            text = explain(error)
-            if self.trouble != text:            # once, not every few seconds
-                self.trouble = text
-                self.fail(text)
+            self.troubled(explain(error))
             if self.server is None:
                 self.server = ""
+                for w in (self.printers_text, self.jobs_text):
+                    say(w, _("It is not known: CUPS could not say."))
                 self.show_page("main")
                 self.search()
             return
@@ -849,8 +927,11 @@ class Printers(Gtk.Window):
         names = {p.name: printer_name(p) for p in printers}
         twins = repeated(names.values())
         self.printer_lines.fill([(p.name, (p, names[p.name] in twins)) for p in printers])
+        say(self.printers_text, _("No printer is set up yet. Add one of those found nearby, below."))
         show_if(self.no_printers, not printers)
-        self.job_lines.fill([(j.id, (j, names.get(j.printer) or one_line(j.printer))) for j in jobs])
+        which = {p.name: self.which(p) for p in printers}
+        self.job_lines.fill([(j.id, (j, which.get(j.printer) or one_line(j.printer))) for j in jobs])
+        say(self.jobs_text, _("Nothing is waiting to be printed. What you print from any program shows here."))
         show_if(self.no_jobs, not jobs)
         self.show_found()
         self.sync()

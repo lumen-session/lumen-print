@@ -3,7 +3,7 @@
     tests/print/cups.sh python3 tests/print/journey_test.py PROGRAM [CLASS...]
 
 With LUMEN_TEST_PICTURES=DIR it leaves there a picture of each step."""
-import os, socket, subprocess, sys, threading, unittest
+import os, signal, socket, subprocess, sys, threading, unittest
 from unittest import mock
 
 WORK = os.environ.get("LUMEN_TEST_DIR", "")
@@ -287,7 +287,45 @@ class Trouble(Case):
         self.picture("no-pkexec")
 
 
+    def test_one_that_rejects_jobs(self):
+        line = self.off("Laser")
+        admin("cupsreject", "Laser")
+        self.assertTrue(until(lambda: words("It does not accept jobs") in seen(line)))
+        button(line, _("Resume")).clicked()
+        self.idle()
+        self.assertTrue(until(lambda: words("Ready") in seen(line)))
+
+    def test_a_description_that_cannot_be_made_leads_to_the_drivers(self):
+        with open(WORK + "/bin/driverless", "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(WORK + "/bin/driverless", 0o755)
+        self.addCleanup(os.unlink, WORK + "/bin/driverless")
+        button(self.window, _("Add by address")).clicked()
+        sheet = self.sheet()
+        sheet.entry.set_text(JET)
+        sheet.entry.activate()
+        self.assertTrue(until(lambda: sheet.lines.lines, 15000))
+        button(sheet.lines, _("Add")).clicked()
+        self.idle()
+        self.assertIsInstance(self.sheet(), program.DriverSheet)
+        self.picture("needs-driver", self.sheet())
+
+
 class Server(Case):
+    def test_cups_goes_silent_and_comes_back(self):
+        line = self.off("Laser")
+        with open(WORK + "/cupsd.pid") as f:
+            pid = int(f.read())
+        self.addCleanup(os.kill, pid, signal.SIGCONT)
+        with mock.patch.object(program, "LATE", 2, create=True):
+            os.kill(pid, signal.SIGSTOP)
+            self.assertTrue(until(lambda: self.notice() == _(
+                "The printing service does not answer. What is shown here may be old."), 15000))
+            self.picture("silent")
+            os.kill(pid, signal.SIGCONT)
+            self.assertTrue(until(lambda: self.notice() == "", 15000))
+        self.assertIn(words("Ready"), seen(line))
+
     def test_cups_stops_and_comes_back(self):
         w, line = self.window, self.off("Laser")
         line.remove_.clicked()

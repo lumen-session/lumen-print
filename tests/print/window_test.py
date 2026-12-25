@@ -1,10 +1,11 @@
 """The window itself, on the fake module of fake/: run on Xvfb, with the program's path as argument."""
-import os, sys, unittest
+import os, subprocess, sys, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "fake"))
 os.environ.pop("FAKE_PRINT", None)
 import lumen_printers as fake          # the program then finds this one already loaded
+from unittest import mock
 from helpers import button, inside, load, run_for, seen, until
 
 program = load(sys.argv.pop(1))
@@ -35,6 +36,19 @@ class Case(unittest.TestCase):
 
     def press(self, widget, text):
         button(widget, text).clicked()
+
+    def pointer(self, widget, *what):
+        """The real pointer on widget, with xdotool; it lets the window live meanwhile."""
+        run_for(100)
+        _ok, x, y = widget.get_window().get_origin()
+        a = widget.get_allocation()
+        if widget.get_has_window():
+            a.x = a.y = 0
+        p = subprocess.Popen(["xdotool", "mousemove", str(x + a.x + a.width // 2), str(y + a.y + a.height // 2),
+                              *map(str, what)])
+        self.assertTrue(until(lambda: p.poll() is not None))
+        run_for(100)
+        self.idle()
 
     def sheet(self):
         self.assertTrue(until(lambda: self.window.sheets and self.window.sheets[-1].get_mapped()))
@@ -185,7 +199,134 @@ class Waiting(Case):
         self.assertEqual(len(fake.asked("add")), 1)
 
 
+    def test_leaving_while_the_printer_is_asked_brings_no_password(self):
+        fake.near.append(NEAR)
+        fake.answers["10.0.0.9"] = [NEAR]
+        w = self.open()
+        gate = fake.hold_back("describe")
+        self.press(w, _("Add by address"))
+        sheet = self.sheet()
+        sheet.entry.set_text("10.0.0.9")
+        sheet.entry.activate()
+        self.assertTrue(until(lambda: sheet.lines.lines))
+        self.press(sheet.lines, _("Add"))
+        sheet.destroy()
+        gate.set()
+        self.idle()
+        self.assertEqual((fake.asked("add"), self.notice()), ([], ""))
+        gate = fake.hold_back("describe")
+        w.found_lines.lines[NEAR.uri].button.clicked()
+        run_for(50)
+        w.close()
+        self.assertTrue(until(lambda: not w.get_visible()))
+        gate.set()
+        self.assertTrue(until(lambda: w.state.closed))
+        self.assertEqual(fake.asked("add"), [])
+
+    def test_it_comes_back_to_say_what_went_wrong(self):
+        fake.near.append(NEAR)
+        w = self.open()
+        gate = fake.hold_back("add")
+        fake.errors["add"] = fake.PrintError("It went off")
+        w.found_lines.lines[NEAR.uri].button.clicked()
+        run_for(100)
+        w.close()
+        self.assertTrue(until(lambda: not w.get_visible()))
+        gate.set()
+        self.assertTrue(until(lambda: w.get_visible() and self.notice() == "It went off"))
+        self.idle()
+        self.assertTrue(w.found_lines.lines[NEAR.uri].button.get_sensitive())
+        w.close()
+        self.assertTrue(until(lambda: w.state.closed))
+
+    def test_cups_does_not_answer_any_more(self):
+        fake.printer_list.append(fake.printer("a"))
+        w = self.open()
+        self.idle()
+        with mock.patch.object(program, "LATE", 1, create=True):
+            gate = fake.hold_back("printers")
+            self.assertTrue(until(lambda: "does not answer" in self.notice() or "no responde" in self.notice(), 12000))
+            w.notice("")
+            run_for(4500)
+            self.assertEqual(self.notice(), "")     # said once
+            w.fail(w.trouble)
+            gate.set()
+            self.assertTrue(until(lambda: self.notice() == ""))
+
+
+class Presses(Case):
+    """Clicks and keys as the X server gives them."""
+
+    def jobs(self, *states):
+        fake.job_list[:] = [Job(i, "job", "a", s, [], 10, 0) for i, s in enumerate(states)]
+
+    def test_a_double_click_is_one(self):
+        fake.printer_list.append(fake.printer("a"))
+        self.jobs("pending", "pending", "pending", "pending")
+        w = self.open()
+        lines = w.job_lines.lines
+        for delay in (80, 200, 300):
+            with self.subTest(delay):
+                double = ("click", "--repeat", 2, "--delay", delay, 1)
+                fake.calls.clear()
+                self.jobs("pending", "pending", "pending", "pending")
+                w.refresh()
+                self.idle()
+                self.pointer(lines[0].buttons["cancel"], *double)
+                self.assertEqual(fake.asked("cancel"), [(0,)])
+                self.assertEqual(list(lines), [1, 2, 3])
+                run_for(400)
+                self.pointer(lines[1].buttons["hold"], *double)
+                self.assertEqual((fake.asked("hold"), fake.asked("release")), ([(1,)], []))
+                run_for(400)
+                self.pointer(w.printer_lines.lines["a"].test, *double)
+                self.assertEqual(fake.asked("test_page"), [("a",)])
+                run_for(400)
+
+    def test_two_clicks_in_two_places_are_two(self):
+        self.jobs("pending", "pending")
+        w = self.open()
+        a, b = (w.job_lines.lines[i].buttons["hold"] for i in (0, 1))
+        self.pointer(a, "click", 1, "mousemove_relative", 0, b.get_allocation().y - a.get_allocation().y, "click", 1)
+        self.assertEqual(sorted(fake.asked("hold")), [(0,), (1,)])
+
+    def test_a_key_kept_down_or_pressed_twice_is_one(self):
+        self.jobs("pending", "pending", "pending")
+        w = self.open()
+        w.get_window().focus(0)
+        w.job_lines.lines[0].buttons["cancel"].grab_focus()
+        self.pointer(w.scroll, "key", "--delay", 150, "Return", "Return", "Return")
+        run_for(500)
+        self.assertEqual((fake.asked("cancel"), fake.asked("hold")), ([(0,)], []))
+        w.job_lines.lines[1].buttons["cancel"].grab_focus()
+        self.pointer(w.scroll, "keydown", "Return", "sleep", 1.5, "keyup", "Return")
+        run_for(500)
+        self.assertEqual((fake.asked("cancel"), fake.asked("hold")), ([(0,), (1,)], []))
+        self.pointer(w.scroll, "key", "Return")     # and a new one counts
+        run_for(500)
+        self.assertEqual(fake.asked("hold"), [(2,)])
+
+
 class Actions(Case):
+    def test_one_that_takes_no_jobs_can_be_put_right(self):
+        fake.printer_list.append(fake.printer("a")._replace(accepting=False))
+        w = self.open()
+        self.press(w.printer_lines.lines["a"], _("Resume"))
+        self.idle()
+        self.assertEqual(fake.asked("resume_printer"), [("a",)])
+
+    def test_the_dialogs_say_which_of_two_of_the_same_name(self):
+        fake.printer_list += [fake.printer("one", "Brother"), fake.printer("two", "Brother"), fake.printer("x", "HP")]
+        w = self.open()
+        for name, shown in (("one", "Brother (one)"), ("two", "Brother (two)"), ("x", "HP")):
+            line = w.printer_lines.lines[name]
+            line.remove_.clicked()
+            self.assertIn(_("Remove “%s”?") % shown, seen(self.sheet()))
+            self.sheet().destroy()
+            line.options.clicked()
+            self.assertEqual(self.sheet().get_title(), _("Options of “%s”") % shown)
+            self.sheet().destroy()
+
     def test_add_a_driverless_one(self):
         fake.near.append(NEAR)
         w = self.open()
@@ -304,6 +445,56 @@ class Finding(Case):
         w.search()
         self.idle()
         self.assertEqual(list(w.found_lines.lines), [NEAR.uri, OLD.uri])
+
+    def test_a_deeper_search_with_nothing_new_says_so(self):
+        fake.near.append(NEAR)
+        w = self.open()
+        self.press(w, _("Search deeper"))
+        self.idle()
+        self.assertEqual(self.notice(), _("The deeper search found no other printer."))
+
+    def test_one_that_needs_a_driver_after_all(self):
+        fake.answers["10.0.0.9"] = [NEAR]
+        fake.driver_list.append(("drv:1", "EPSON ET"))
+        w = self.open()
+        self.press(w, _("Add by address"))
+        sheet = self.sheet()
+        sheet.entry.set_text("10.0.0.9")
+        sheet.entry.activate()
+        self.assertTrue(until(lambda: sheet.lines.lines))
+        fake.errors["add"] = fake.NeedsDriver("choose its maker")
+        self.press(sheet.lines, _("Add"))
+        self.idle()
+        self.assertTrue(sheet.gone)
+        sheet = self.sheet()
+        self.assertIsInstance(sheet, program.DriverSheet)
+        self.assertTrue(until(lambda: sheet.driver() == "drv:1"))
+        sheet.button.clicked()
+        self.idle()
+        self.assertEqual((sheet.gone, sheet.message.get_text()), (False, "choose its maker"))      # no circle
+        del fake.errors["add"]
+        sheet.button.clicked()
+        self.idle()
+        self.assertEqual(fake.asked("add")[-1], (NEAR, None, "drv:1"))
+
+    def test_by_address_one_already_set_up_says_so(self):
+        fake.answers["10.0.0.9"] = [NEAR._replace(queue="Kitchen")]
+        w = self.open()
+        self.press(w, _("Add by address"))
+        sheet = self.sheet()
+        sheet.entry.set_text("10.0.0.9")
+        sheet.entry.activate()
+        self.assertTrue(until(lambda: sheet.lines.lines))
+        self.assertIn(_("already set up as “%s”") % "Kitchen", sheet.lines.lines[NEAR.uri].detail.get_text())
+
+    def test_added_by_address_it_is_not_left_from_the_deeper_search(self):
+        fake.deep.append(NEAR._replace(uri="ipp://same._ipp._tcp.local/"))
+        w = self.open()
+        self.press(w, _("Search deeper"))
+        self.idle()
+        w.add_printer(NEAR, None, None)
+        self.idle()
+        self.assertEqual(w.found_lines.lines, {})
 
     def test_an_error_searching_is_said_in_its_place(self):
         fake.errors["discover"] = fake.PrintError("No ippfind")
@@ -442,6 +633,21 @@ class Server(Case):
             self.assertFalse(w.server_button.get_sensitive())
             self.assertTrue(until(lambda: w.stack.get_visible_child_name() == "main"))
             w.destroy()
+
+    def test_an_error_at_the_start_is_not_an_empty_list(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.errors["printers"] = fake.PrintError("Odd answer")
+        w = self.open()
+        self.assertEqual(self.notice(), "Odd answer")
+        said = " ".join(seen(w))
+        for text in (_("No printer is set up yet. Add one of those found nearby, below."),
+                     _("Nothing is waiting to be printed. What you print from any program shows here.")):
+            self.assertNotIn(text, said)
+        fake.errors.clear()
+        w.refresh()
+        self.idle()
+        self.assertEqual(list(w.printer_lines.lines), ["a"])
+        self.assertIn(_("Nothing is waiting to be printed. What you print from any program shows here."), seen(w))
 
     def test_trouble_is_said_once_and_forgotten_when_it_ends(self):
         w = self.open()

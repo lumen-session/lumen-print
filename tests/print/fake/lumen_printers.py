@@ -13,7 +13,7 @@ def _(text):
     return ES.get(text, text) if os.environ.get("LANG", "").startswith("es") else text
 
 Printer = collections.namedtuple("Printer", "name label model uri state reasons message accepting default")
-Found = collections.namedtuple("Found", "label uri kind model driverless")
+Found = collections.namedtuple("Found", "label uri kind model driverless queue", defaults=[None])
 Job = collections.namedtuple("Job", "id title printer state reasons size created")
 Option = collections.namedtuple("Option", "key label choices current")
 
@@ -23,6 +23,10 @@ class PrintError(Exception):
 
 
 class Cancelled(PrintError):
+    pass
+
+
+class NeedsDriver(PrintError):
     pass
 
 
@@ -155,7 +159,12 @@ def discover(timeout=6): return _call("discover", timeout)
 def discover_all(): return _call("discover_all")
 def probe(address): return _call("probe", address)
 def drivers(words): return _call("drivers", words)
-def add(found, label=None, driver=None): return _call("add", found, label, driver)
+def add(found, label=None, driver=None, wanted=lambda: True):
+    if "describe" in gates:         # the printer says what it can do, before the password
+        gates["describe"].wait(20)
+    if not wanted():
+        raise Cancelled("cancelled")
+    return _call("add", found, label, driver)
 def remove(name): return _call("remove", name)
 def resume_printer(name): return _call("resume_printer", name)
 def set_default(name): return _call("set_default", name)
