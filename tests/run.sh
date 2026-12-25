@@ -21,6 +21,7 @@ cups tests/print/printers_test.py Printing
 cups tests/print/printers_test.py Choosing Server Words
 cups tests/print/journey_test.py "$PREFIX/bin/lumen-print" First Server
 cups tests/print/journey_test.py "$PREFIX/bin/lumen-print" Trouble
+t python3 -B tests/print/art_test.py
 t tests/print/run.sh "$PREFIX"
 wait
 for i in $(seq "$n"); do cat "$OUT/$i"; done

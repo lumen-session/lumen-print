@@ -39,4 +39,6 @@ def seen(widget):
 
 
 def button(widget, text):
-    return next(b for b in inside(widget, Gtk.Button) if b.get_mapped() and b.get_label() == text)
+    """The button that says so, itself or, one with only an icon, when it is pointed at or read aloud."""
+    return next(b for b in inside(widget, Gtk.Button) if b.get_mapped()
+                and text in (b.get_label(), b.get_tooltip_text(), b.get_accessible().get_name()))

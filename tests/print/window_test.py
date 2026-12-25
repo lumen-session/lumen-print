@@ -50,6 +50,17 @@ class Case(unittest.TestCase):
         run_for(100)
         self.idle()
 
+    def big(self, name):
+        """The header, with that printer in it."""
+        self.window.choose(name)
+        self.assertEqual(self.window.header.printer.name, name)
+        return self.window.header
+
+    def names(self):
+        """The printers shown: the big one and the others."""
+        big = self.window.header.printer
+        return ([big.name] if big else []) + list(self.window.others.lines)
+
     def sheet(self):
         self.assertTrue(until(lambda: self.window.sheets and self.window.sheets[-1].get_mapped()))
         return self.window.sheets[-1]
@@ -59,22 +70,33 @@ class Shown(Case):
     def test_a_printer_with_its_state_and_the_default_mark(self):
         fake.printer_list += [fake.printer("a", "Kitchen", default=True), fake.printer("b", "Office", "stopped")]
         w = self.open()
-        a, b = w.printer_lines.lines["a"], w.printer_lines.lines["b"]
-        self.assertIn(_("Default"), seen(a))
-        self.assertNotIn(_("Default"), seen(b))
-        self.assertNotIn(_("Make default"), seen(a))
-        self.assertNotIn(_("Resume"), seen(a))
-        self.assertIn(_("Resume"), seen(b))
-        self.assertIn(fake.state_text(fake.printer_list[1]), seen(b))
+        h = w.header
+        self.assertEqual((h.title.get_text(), list(w.others.lines)), ("Kitchen", ["b"]))      # the default is the big one
+        self.assertIn(_("Default"), h.detail.get_text())
+        self.assertFalse(h.default.get_visible() or h.resume.get_visible())
+        self.assertIn(fake.state_text(fake.printer_list[1]), seen(w.others.lines["b"]))
+        w.others.lines["b"].clicked()
+        self.assertEqual((h.title.get_text(), list(w.others.lines)), ("Office", ["a"]))
+        self.assertIn(_("Default"), " ".join(seen(w.others.lines["a"])))
+        self.assertNotIn(_("Default"), h.detail.get_text())
+        self.assertTrue(h.default.get_visible() and h.resume.get_mapped())
+        self.assertEqual(h.state.get_text(), fake.state_text(fake.printer_list[1]))
+        w.refresh()
+        self.idle()
+        self.assertEqual(h.title.get_text(), "Office")          # it stays the big one
+        fake._remove("b")
+        w.refresh()
+        self.idle()
+        self.assertEqual(h.title.get_text(), "Kitchen")
 
     def test_names_are_text_in_one_line(self):
         bad = '<b>"x"</b> &amp;\nsecond\u202e line' + "y" * 300
-        fake.printer_list.append(fake.printer("a", bad))
+        fake.printer_list += [fake.printer("a", bad), fake.printer("b", bad, model=bad)]
         fake.near.append(NEAR._replace(label=bad))
         fake.job_list.append(Job(1, bad, "a", "pending", [], 10, 0))
         w = self.open()
-        for lines in (w.printer_lines, w.found_lines, w.job_lines):
-            line, = lines.lines.values()
+        w.show_adding(True)
+        for line in (w.header, *w.others.lines.values(), *w.found_lines.lines.values(), *w.job_lines.lines.values()):
             text = line.title.get_text()
             self.assertTrue(text.startswith('<b>"x"</b> &amp; second line'), text)
             self.assertEqual(line.title.get_layout().get_line_count(), 1)
@@ -84,30 +106,35 @@ class Shown(Case):
         fake.printer_list += [fake.printer("one", "Brother"), fake.printer("two", "Brother")]
         fake.near += [NEAR, NEAR._replace(uri="ipp://other.local/ipp/print")]
         w = self.open()
-        for name in ("one", "two"):
-            self.assertIn(name, w.printer_lines.lines[name].detail.get_text())
+        self.assertIn("one", w.header.detail.get_text())
+        self.assertIn("two", w.others.lines["two"].state.get_text())
         for uri in (f.uri for f in fake.near):
             self.assertIn(uri, w.found_lines.lines[uri].detail.get_text())
         for uri in (f.uri for f in fake.near):
             w.found_lines.lines[uri].button.clicked()
             self.idle()
         self.assertEqual([a[0].uri for a in fake.asked("add")], [f.uri for f in fake.near])
-        self.assertEqual(len(w.printer_lines.lines), 4)
+        self.assertEqual(len(self.names()), 4)
 
     def test_what_to_do_when_there_is_nothing(self):
         w = self.open()
-        for card in (w.no_printers, w.nothing_found, w.no_jobs):
-            self.assertTrue(card.get_mapped())
+        self.assertEqual(w.header.title.get_text(), _("No printer is set up yet"))
+        self.assertTrue(w.nothing_found.get_mapped())
+        button(w, _("Add by address"))
+        for absent in (w.job_lines, w.choices, w.header.corner, w.adding_bar):
+            self.assertFalse(absent.get_mapped())
         fake.printer_list.append(fake.printer("a"))
         w.refresh()
         self.idle()
-        self.assertFalse(w.no_printers.get_visible())
+        self.assertEqual(w.header.title.get_text(), "a")
+        self.assertTrue(w.header.corner.get_mapped())
+        self.assertFalse(w.finder.get_visible())
 
     def test_looking_again_keeps_the_lines_the_keyboard_and_the_scroll(self):
-        fake.printer_list += [fake.printer("p%d" % i) for i in range(12)]
+        fake.printer_list += [fake.printer("p%d" % i) for i in range(30)]
         w = self.open()
-        line = w.printer_lines.lines["p5"]
-        line.options.grab_focus()
+        line = w.others.lines["p5"]
+        line.grab_focus()
         run_for(100)
         place = w.scroll.get_vadjustment()
         place.set_value(300)
@@ -116,22 +143,22 @@ class Shown(Case):
         w.refresh()
         self.idle()
         run_for(100)
-        self.assertIs(w.printer_lines.lines["p5"], line)
-        self.assertTrue(line.resume.get_mapped())
-        self.assertIs(w.get_focus(), line.options)
+        self.assertIs(w.others.lines["p5"], line)
+        self.assertIn(fake.state_text(fake.printer_list[5]), seen(line))
+        self.assertIs(w.get_focus(), line)
         self.assertEqual(place.get_value(), 300)
 
     def test_tab_brings_what_it_reaches_into_view(self):
-        fake.printer_list += [fake.printer("p%d" % i) for i in range(12)]
+        fake.printer_list += [fake.printer("p%d" % i) for i in range(30)]
         w = self.open()
         run_for(100)
-        w.printer_lines.lines["p11"].options.grab_focus()
+        w.others.lines["p29"].grab_focus()
         self.assertTrue(until(lambda: w.scroll.get_vadjustment().get_value() > 0))
 
     def test_it_looks_again_by_itself(self):
         w = self.open()
         fake.printer_list.append(fake.printer("a"))
-        self.assertTrue(until(lambda: "a" in w.printer_lines.lines, 6000))
+        self.assertTrue(until(lambda: self.names() == ["a"], 6000))
 
 
 class Waiting(Case):
@@ -157,13 +184,13 @@ class Waiting(Case):
         w.refresh()
         self.assertTrue(until(lambda: len(fake.asked("printers")) > looks))        # it has the old list
         shown = []
-        fill = w.printer_lines.fill
-        w.printer_lines.fill = lambda things: shown.append([key for key, _args in things]) or fill(things)
+        show = w.show_printers
+        w.show_printers = lambda: shown.append([p.name for p in w.raw]) or show()
         w.act(("x",), lambda: fake._remove("a"))
         self.assertTrue(until(lambda: not w.busy))
         gate.set()
         self.idle()
-        self.assertEqual(shown, [[]])
+        self.assertEqual((shown, self.names()), ([[]], []))
 
     def test_only_the_last_question_is_answered(self):
         answers, gate = [], program.threading.Event()
@@ -279,7 +306,9 @@ class Presses(Case):
                 self.pointer(lines[1].buttons["hold"], *double)
                 self.assertEqual((fake.asked("hold"), fake.asked("release")), ([(1,)], []))
                 run_for(400)
-                self.pointer(w.printer_lines.lines["a"].test, *double)
+                self.pointer(w.header.more, "click", 1)
+                run_for(400)
+                self.pointer(w.header.test, *double)
                 self.assertEqual(fake.asked("test_page"), [("a",)])
                 run_for(400)
 
@@ -287,7 +316,8 @@ class Presses(Case):
         self.jobs("pending", "pending")
         w = self.open()
         a, b = (w.job_lines.lines[i].buttons["hold"] for i in (0, 1))
-        self.pointer(a, "click", 1, "mousemove_relative", 0, b.get_allocation().y - a.get_allocation().y, "click", 1)
+        _x, down = b.translate_coordinates(a, 0, 0)
+        self.pointer(a, "click", 1, "mousemove_relative", 0, down, "click", 1)
         self.assertEqual(sorted(fake.asked("hold")), [(0,), (1,)])
 
     def test_a_key_kept_down_or_pressed_twice_is_one(self):
@@ -307,11 +337,43 @@ class Presses(Case):
         self.assertEqual(fake.asked("hold"), [(2,)])
 
 
+    def test_everything_by_keyboard(self):
+        fake.scene("three")
+        fake.job_list.append(Job(1, "job", "Laser", "held", [], 10, 0))
+        w = self.open()
+        self.assertTrue(until(lambda: w.choices.pills))
+        w.get_window().focus(0)
+        w.header.plus.grab_focus()
+        reached = []
+        while len(reached) < 30:
+            reached.append(w.get_focus())
+            self.pointer(w.scroll, "key", "Tab")
+            if w.get_focus() is reached[0]:
+                break
+        buttons = w.job_lines.lines[1].buttons
+        self.assertEqual(reached, [w.header.plus, w.header.more, *w.choices.pills.values(), *w.others.lines.values(),
+                                   buttons["release"], buttons["cancel"]])
+        w.header.more.grab_focus()
+        self.pointer(w.scroll, "key", "Return")
+        self.assertTrue(until(lambda: w.get_focus() is w.header.test))
+        run_for(400)
+        self.pointer(w.scroll, "key", "Return")
+        self.assertEqual(fake.asked("test_page"), [("Brother_DCP_T510W",)])
+        run_for(400)
+        self.assertIs(w.get_focus(), w.header.more)
+        w.choices.pills["ColorModel"].grab_focus()
+        self.pointer(w.scroll, "key", "Return")
+        run_for(500)
+        self.pointer(w.scroll, "key", "Right", "Return")
+        self.assertEqual(fake.asked("set_options"), [("Brother_DCP_T510W", {"ColorModel": "Gray"})])
+        self.assertIs(w.get_focus(), w.choices.pills["ColorModel"])
+
+
 class Actions(Case):
     def test_one_that_takes_no_jobs_can_be_put_right(self):
         fake.printer_list.append(fake.printer("a")._replace(accepting=False))
         w = self.open()
-        self.press(w.printer_lines.lines["a"], _("Resume"))
+        self.press(w.header, _("Resume"))
         self.idle()
         self.assertEqual(fake.asked("resume_printer"), [("a",)])
 
@@ -319,13 +381,12 @@ class Actions(Case):
         fake.printer_list += [fake.printer("one", "Brother"), fake.printer("two", "Brother"), fake.printer("x", "HP")]
         w = self.open()
         for name, shown in (("one", "Brother (one)"), ("two", "Brother (two)"), ("x", "HP")):
-            line = w.printer_lines.lines[name]
-            line.remove_.clicked()
+            self.big(name).remove_.clicked()
             self.assertIn(_("Remove “%s”?") % shown, seen(self.sheet()))
             self.sheet().destroy()
-            line.options.clicked()
-            self.assertEqual(self.sheet().get_title(), _("Options of “%s”") % shown)
-            self.sheet().destroy()
+            w.header.test.clicked()
+            self.idle()
+            self.assertEqual(self.notice(), _("A test page was sent to “%s”.") % shown)
 
     def test_add_a_driverless_one(self):
         fake.near.append(NEAR)
@@ -340,7 +401,7 @@ class Actions(Case):
         self.idle()
         self.assertEqual(fake.asked("add"), [(NEAR, None, None)])
         self.assertEqual(list(w.found_lines.lines), [])
-        self.assertEqual(len(w.printer_lines.lines), 1)
+        self.assertEqual(w.header.title.get_text(), NEAR.label)       # and it is shown
         self.assertIn(NEAR.label, self.notice())
 
     def test_the_password_dialog_closed_says_nothing(self):
@@ -357,11 +418,11 @@ class Actions(Case):
     def test_what_goes_wrong_is_said_and_the_button_comes_back(self):
         fake.printer_list.append(fake.printer("a"))
         w = self.open()
-        line = w.printer_lines.lines["a"]
+        line = w.header
         for error in (fake.PrintError("It is <off>"), ValueError("odd")):
             fake.errors["test_page"] = error
             line.test.clicked()
-            self.assertFalse(line.options.get_sensitive())
+            self.assertFalse(line.test.get_sensitive())
             self.idle()
             self.assertIn(str(error), self.notice())
             self.assertTrue(line.test.get_sensitive())
@@ -374,17 +435,18 @@ class Actions(Case):
         fake.scene("full")
         self.open()
         self.idle()
-        self.assertEqual({c[0] for c in fake.calls}, {"server_state", "printers", "jobs", "discover"})
+        self.assertEqual({c[0] for c in fake.calls}, {"server_state", "printers", "jobs", "discover", "options", "health"})
 
     def test_one_question_for_the_password_at_a_time(self):
-        fake.printer_list += [fake.printer("a", state="stopped"), fake.printer("b")]
+        fake.printer_list += [fake.printer("a", state="stopped", default=True), fake.printer("b")]
         fake.near.append(NEAR)
         w = self.open()
         gate = fake.hold_back("resume_printer")
-        w.printer_lines.lines["a"].resume.clicked()
+        w.header.resume.clicked()
         self.assertFalse(w.found_lines.lines[NEAR.uri].button.get_sensitive())
-        self.assertFalse(w.printer_lines.lines["b"].remove_.get_sensitive())
-        self.assertTrue(w.printer_lines.lines["b"].test.get_sensitive())
+        self.assertFalse(w.header.test.get_sensitive())
+        self.assertFalse(self.big("b").remove_.get_sensitive())     # another printer's too
+        self.assertTrue(w.header.test.get_sensitive())
         gate.set()
         self.idle()
         self.assertTrue(w.found_lines.lines[NEAR.uri].button.get_sensitive())
@@ -392,38 +454,46 @@ class Actions(Case):
     def test_the_keyboard_keeps_its_place(self):
         fake.printer_list += [fake.printer("a", default=True), fake.printer("b")]
         w = self.open()
-        line = w.printer_lines.lines["b"]
-        line.test.grab_focus()
-        line.test.clicked()
-        self.idle()
-        self.assertIs(w.get_focus(), line.test)
-        line.default.grab_focus()
-        line.default.clicked()          # it goes away: another of the same line has the keyboard
-        self.idle()
+        h = self.big("b")
+        for item in (h.test, h.default):        # from the menu it goes back to its button
+            h.more.grab_focus()
+            h.more.clicked()
+            self.assertTrue(until(item.get_mapped))
+            item.grab_focus()
+            item.clicked()
+            self.idle()
+            self.assertTrue(until(lambda: w.get_focus() is h.more))
         self.assertEqual(fake.asked("set_default"), [("b",)])
-        self.assertTrue(line.badge.get_mapped())
+        self.assertIn(_("Default"), h.detail.get_text())
+        fake.job_list.append(Job(1, "job", "a", "pending", [], 10, 0))
+        w.refresh()
+        self.idle()
+        line = w.job_lines.lines[1]
+        line.buttons["hold"].grab_focus()
+        line.buttons["hold"].clicked()          # it goes away: another of the same line has the keyboard
+        self.idle()
         self.assertTrue(w.get_focus() and w.get_focus().is_ancestor(line))
 
     def test_remove_asks_first(self):
         fake.printer_list.append(fake.printer("a"))
         w = self.open()
-        w.printer_lines.lines["a"].remove_.clicked()
+        w.header.remove_.clicked()
         sheet = self.sheet()
         self.assertEqual(sheet.get_focus().get_label(), _("Cancel"))
         self.press(sheet, _("Cancel"))
         run_for(100)
         self.assertEqual(fake.asked("remove"), [])
-        w.printer_lines.lines["a"].remove_.clicked()
+        w.header.remove_.clicked()
         self.press(self.sheet(), _("Remove"))
         self.idle()
         self.assertEqual(fake.asked("remove"), [("a",)])
-        self.assertEqual((w.sheets, list(w.printer_lines.lines)), ([], []))
+        self.assertEqual((w.sheets, self.names()), ([], []))
 
     def test_the_queue(self):
         fake.job_list += [Job(i, "job", "a", s, [], 10, 0) for i, s in
                           enumerate(("pending", "held", "printing", "stopped"))]
         w = self.open()
-        have = {i: [b.get_label() for b in inside(line, Gtk.Button) if b.get_mapped()]
+        have = {i: [b.get_tooltip_text() for b in inside(line, Gtk.Button) if b.get_mapped()]
                 for i, line in w.job_lines.lines.items()}
         self.assertEqual(have, {0: [_("Hold"), _("Cancel")], 1: [_("Resume"), _("Cancel")], 2: [_("Cancel")],
                                 3: [_("Retry"), _("Cancel")]})
@@ -553,52 +623,303 @@ class Finding(Case):
         self.assertTrue(sheet.gone)
 
     def test_a_dialog_closed_while_it_waits(self):
-        fake.printer_list.append(fake.printer("a"))
-        gate = fake.hold_back("options")
+        gate = fake.hold_back("probe")
         w = self.open()
-        w.printer_lines.lines["a"].options.clicked()
-        self.sheet().response(Gtk.ResponseType.DELETE_EVENT)
+        self.press(w, _("Add by address"))
+        sheet = self.sheet()
+        sheet.entry.set_text("10.0.0.9")
+        sheet.entry.activate()
+        run_for(50)
+        sheet.response(Gtk.ResponseType.DELETE_EVENT)
         gate.set()
         run_for(200)
         self.assertEqual((w.sheets, self.notice()), ([], ""))
 
+    def test_the_plus_shows_how_to_add_one_and_goes_back(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.near.append(NEAR)
+        w = self.open()
+        self.assertFalse(w.finder.get_visible())
+        self.press(w, _("Add a printer"))
+        self.idle()
+        self.assertTrue(w.found_lines.lines[NEAR.uri].button.get_mapped())
+        self.assertFalse(w.header.get_mapped())
+        self.assertIs(w.get_focus(), w.back)
+        self.press(w, _("Back"))
+        self.assertTrue(w.header.get_mapped())
+        self.assertIs(w.get_focus(), w.header.plus)
+        w.header.plus.clicked()
+        self.press(w.found_lines, _("Add"))
+        self.idle()
+        self.assertEqual((w.header.title.get_text(), w.header.get_mapped()), (NEAR.label, True))
+
+    def test_escape_goes_back_one_step(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.option_list.extend(fake.brother())
+        w = self.open()
+        self.assertTrue(until(lambda: w.choices.pills))
+        w.get_window().focus(0)
+        w.choices.unfold("PageSize")
+        self.pointer(w.scroll, "key", "Escape")
+        self.assertIsNone(w.choices.open)
+        w.show_adding(True)
+        self.pointer(w.scroll, "key", "Escape")
+        self.assertTrue(w.header.get_mapped() and not w.state.closed)
+
 
 class Options(Case):
-    def test_only_what_changed_is_written(self):
-        fake.printer_list.append(fake.printer("a"))
+    def options(self, *printers):
+        fake.printer_list += printers or [fake.printer("a")]
         fake.option_list += [Option("PageSize", "Paper", [("A4", "A4"), ("Letter", "Letter")], "A4"),
                              Option("Duplex", "Two <sides>", [("None", "No"), ("Long", "Yes")], "None"),
                              Option("Odd", "Odd", [("x", "x")], "not offered")]
         w = self.open()
-        w.printer_lines.lines["a"].options.clicked()
-        sheet = self.sheet()
-        self.assertTrue(until(lambda: len(sheet.combos) == 3))
-        sheet.combos["Duplex"][0].set_active_id("Long")
+        self.assertTrue(until(lambda: len(w.choices.pills) == 3))
+        return w
+
+    def shown(self):
+        return [pill.value.get_text() for pill in self.window.choices.pills.values()]
+
+    def pick(self, pill, text):
+        self.window.choices.pills[pill].clicked()
+        self.assertTrue(until(self.window.choices.grid.get_mapped))
+        self.press(self.window.choices.grid, text)
+
+    def test_one_press_keeps_only_what_changed(self):
+        w = self.options()
+        self.assertEqual(self.shown(), ["A4", "No", ""])
+        self.assertIn("Two <sides>", seen(w.choices))
+        w.choices.pills["Duplex"].clicked()
+        self.assertTrue(until(w.choices.drawer.get_child_revealed))
+        self.assertEqual(w.get_focus().get_accessible().get_name(), "No")       # the keyboard is at what is chosen
         fake.errors["set_options"] = fake.PrintError("Read-only")
-        sheet.save.clicked()
+        self.press(w.choices.grid, "Yes")
+        self.assertEqual(self.shown(), ["A4", "Yes", ""])
         self.idle()
-        self.assertEqual((sheet.gone, sheet.message.get_text()), (False, "Read-only"))
+        self.assertEqual((self.notice(), self.shown()), ("Read-only", ["A4", "No", ""]))
+        self.assertIs(w.get_focus(), w.choices.pills["Duplex"])
         del fake.errors["set_options"]
-        sheet.save.clicked()
+        self.pick("Duplex", "Yes")
         self.idle()
         self.assertEqual(fake.asked("set_options")[-1], ("a", {"Duplex": "Long"}))
-        self.assertTrue(sheet.gone)
+        self.assertEqual((self.shown(), w.choices.open), (["A4", "Yes", ""], None))
+        times = len(fake.asked("set_options"))
+        self.pick("Duplex", "Yes")              # what it was already: nothing to write
+        self.assertEqual(len(fake.asked("set_options")), times)
 
-    def test_a_printer_that_does_not_answer(self):
+    def test_one_drawer_at_a_time(self):
+        w = self.options()
+        pills = w.choices.pills
+        pills["PageSize"].clicked()
+        pills["Duplex"].clicked()
+        self.assertEqual([k for k, p in pills.items() if p.get_style_context().has_class("open")], ["Duplex"])
+        self.assertTrue(until(lambda: sorted(seen(w.choices.grid)) == ["No", "Yes"]))
+        pills["Duplex"].clicked()
+        self.assertTrue(until(lambda: not w.choices.drawer.get_child_revealed()))
+        self.assertEqual(fake.asked("set_options"), [])
+
+    def test_the_options_are_those_of_the_big_one(self):
+        w = self.options(fake.printer("a", default=True), fake.printer("b"))
+        gate = fake.hold_back("options")
+        fake.option_list[0] = fake.option_list[0]._replace(current="Letter")
+        self.big("b")
+        self.assertEqual(w.choices.pills, {})           # not the ones of the other meanwhile
+        self.big("a")
+        fake.option_list[0] = fake.option_list[0]._replace(current="A4")
+        gate.set()
+        self.assertTrue(until(lambda: w.choices.pills and not w.choices.look.busy))
+        self.assertEqual((fake.asked("options")[-1], self.shown()[0]), (("a",), "A4"))
+
+    def test_one_that_fails_after_another_printer_is_shown(self):
+        w = self.options(fake.printer("a", default=True), fake.printer("b"))
+        gate = fake.hold_back("set_options")
+        fake.errors["set_options"] = fake.PrintError("Read-only")
+        self.pick("PageSize", "Letter")
+        self.assertFalse(w.choices.pills["PageSize"].get_sensitive())
+        self.big("b")
+        self.assertTrue(until(lambda: w.choices.pills))
+        self.assertTrue(w.choices.pills["PageSize"].get_sensitive())
+        gate.set()
+        self.idle()
+        self.assertEqual((self.notice(), self.shown()[0]), ("Read-only", "A4"))
+
+    def test_options_that_cannot_be_known(self):
         fake.printer_list.append(fake.printer("a"))
         fake.errors["options"] = fake.PrintError("It does not answer")
         w = self.open()
-        w.printer_lines.lines["a"].options.clicked()
-        sheet = self.sheet()
-        self.assertTrue(until(lambda: sheet.message.get_text() == "It does not answer"))
-        self.assertFalse(sheet.save.get_sensitive())
+        self.assertTrue(until(lambda: "It does not answer" in seen(w.choices)))
+        self.assertEqual(self.notice(), "")
+        del fake.errors["options"]
+        fake.option_list.append(Option("PageSize", "Paper", [("A4", "A4"), ("Letter", "Letter")], "A4"))
+        w.refresh()
+        self.assertTrue(until(lambda: w.choices.pills))         # it asks again by itself
+        self.assertNotIn("It does not answer", seen(w.choices))
+
+    def test_a_printer_with_nothing_to_choose(self):
+        fake.printer_list.append(fake.printer("a"))
+        w = self.open()
+        self.assertTrue(until(lambda: not w.choices.get_visible()))
+
+    def test_closing_while_they_are_asked(self):
+        fake.printer_list.append(fake.printer("a"))
+        gate = fake.hold_back("options")
+        w = self.open()
+        w.close()
+        self.assertTrue(until(lambda: w.state.closed))
+        gate.set()
+        run_for(200)
+
+
+class Health(Case):
+    def test_one_that_is_off_is_said_and_drawn(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.said["a"] = ["offline"]
+        w = self.open()
+        self.assertTrue(until(lambda: w.header.art.condition == "off"))
+        self.assertEqual(w.header.state.get_text(), fake.state_text(w.header.printer))
+        w.refresh()
+        self.idle()
+        self.assertEqual(w.header.art.condition, "off")         # CUPS, that does not know, does not undo it
+        fake.said["a"] = []
+        with mock.patch.object(program, "HEALTH", 0):
+            w.refresh()
+            self.assertTrue(until(lambda: w.header.art.condition == "ready"))
+
+    def test_it_is_not_asked_all_the_time_nor_while_it_prints(self):
+        fake.printer_list += [fake.printer("a", state="printing", default=True), fake.printer("b")]
+        w = self.open()
+        self.assertTrue(until(lambda: fake.asked("health") and not w.doctor.busy))
+        for _time in range(3):
+            w.refresh()
+            self.idle()
+        self.assertEqual([p.name for p, in fake.asked("health")], ["b"])
+
+    def test_what_it_said_before_printing_is_forgotten(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.said["a"] = ["offline"]
+        w = self.open()
+        self.assertTrue(until(lambda: w.header.art.condition == "off"))
+        fake.printer_list[0] = fake.printer("a", state="printing")
+        w.refresh()
+        self.idle()
+        self.assertEqual((w.header.art.condition, w.health), ("printing", {}))
+
+    def test_a_slow_one_holds_nothing_back(self):
+        fake.printer_list.append(fake.printer("a"))
+        gate = fake.hold_back("health")
+        w = self.open()
+        self.assertEqual(w.header.art.condition, "ready")
+        fake.printer_list[0] = fake.printer("a", state="stopped")
+        w.refresh()
+        self.idle()
+        gate.set()
+        self.assertTrue(until(lambda: not w.doctor.busy))
+        self.assertEqual((w.header.art.condition, w.health), ("fault", {}))
+        w.close()
+
+    def test_a_document_that_waits_for_paper_has_no_moving_bar(self):
+        fake.job_list.append(Job(1, "job", "a", "printing", [], 10, 0))
+        fake.printer_list.append(fake.printer("a", state="printing"))
+        w = self.open()
+        line = w.job_lines.lines[1]
+        self.assertTrue(line.bar.get_mapped())
+        fake.printer_list[0] = fake.printer("a", state="printing", reasons=["media-empty"])
+        w.refresh()
+        self.idle()
+        self.assertFalse(line.bar.get_visible())
+        self.assertIn(fake.state_text(fake.printer_list[0]), line.detail.get_text())
+        self.assertEqual(w.header.art.condition, "paper")
+
+
+class Look(Case):
+    """Sizes, movement and colours."""
+
+    def moving(self, on):
+        settings = Gtk.Settings.get_default()
+        self.addCleanup(settings.set_property, "gtk-enable-animations", settings.get_property("gtk-enable-animations"))
+        settings.set_property("gtk-enable-animations", on)
+
+    def test_it_is_as_tall_as_what_it_shows(self):
+        fake.printer_list.append(fake.printer("a"))
+        w = self.open()
+        run_for(300)
+        width, short = w.get_size()
+        fake.job_list += [Job(i, "job", "a", "pending", [], 10, 0) for i in range(3)]
+        w.refresh()
+        self.idle()
+        self.assertTrue(until(lambda: w.get_size()[1] > short + 150))
+        fake.job_list.clear()
+        w.refresh()
+        self.idle()
+        self.assertTrue(until(lambda: w.get_size() == (width, short)), w.get_size())
+        fake.job_list += [Job(i, "job", "a", "pending", [], 10, 0) for i in range(40)]
+        w.refresh()
+        self.idle()
+        run_for(400)
+        self.assertLess(w.get_size()[1], 900)           # and never more than the screen
+
+    def test_jobs_come_and_go_gently(self):
+        self.moving(True)
+        fake.printer_list.append(fake.printer("a"))
+        fake.job_list += [Job(i, "job", "a", "pending", [], 10, 0) for i in range(3)]
+        w = self.open()
+        run_for(300)
+        line, card = w.job_lines.lines[1], w.job_lines.card
+        line.buttons["cancel"].clicked()
+        self.idle()
+        self.assertEqual(list(w.job_lines.lines), [0, 2])
+        self.assertEqual(len(card.get_children()), 3)           # it is still going
+        self.assertFalse(line.buttons["cancel"].is_sensitive())
+        fake.job_list.append(Job(3, "job", "a", "pending", [], 10, 0))
+        w.refresh()
+        self.idle()
+        self.assertTrue(until(lambda: len(card.get_children()) == 3))
+        self.assertEqual([r.get_child() for r in card.get_children()], list(w.job_lines.lines.values()))
+        fake.job_list.clear()
+        w.refresh()
+        self.idle()
+        self.assertTrue(until(lambda: not w.job_lines.get_visible()))
+
+    def test_nothing_moves_without_animations(self):
+        fake.printer_list.append(fake.printer("a", state="printing"))
+        fake.job_list.append(Job(1, "job", "a", "printing", [], 10, 0))
+        w = self.open()
+        bar = w.job_lines.lines[1].bar
+        self.moving(True)
+        self.assertTrue(w.header.art.tick and bar.tick)
+        self.moving(False)
+        self.assertFalse(w.header.art.tick or bar.tick)
+        fake.job_list.clear()
+        w.refresh()
+        self.idle()
+        self.assertFalse(w.job_lines.get_visible())             # at once
+        self.moving(True)
+        self.assertTrue(w.header.art.tick)
+        fake.printer_list[0] = fake.printer("a")
+        w.refresh()
+        self.idle()
+        self.assertFalse(w.header.art.tick)                     # one that rests costs nothing
+
+    def test_what_has_no_words_says_them(self):
+        fake.scene("three")
+        fake.job_list.append(Job(1, "job", "Laser", "held", [], 10, 0))
+        w = self.open()
+        self.assertTrue(until(lambda: w.choices.pills))
+        w.header.more.clicked()
+        run_for(300)
+        for b in inside(w, Gtk.Button) + inside(w.header.menu, Gtk.Button):
+            if b.get_mapped():
+                self.assertTrue(b.get_accessible().get_name(), b)
+        self.assertEqual(w.header.art.get_accessible().get_name(), w.header.state.get_text())
+        for b in (w.header.plus, w.header.more, w.job_lines.lines[1].buttons["release"]):
+            self.assertTrue(b.get_tooltip_text())
 
 
 class Server(Case):
     def test_it_stops_and_comes_back(self):
         fake.printer_list.append(fake.printer("a"))
         w = self.open()
-        w.printer_lines.lines["a"].remove_.clicked()
+        w.header.remove_.clicked()
         self.sheet()
         fake.server = "stopped"
         fake.errors["printers"] = fake.PrintError("gone")
@@ -640,14 +961,13 @@ class Server(Case):
         w = self.open()
         self.assertEqual(self.notice(), "Odd answer")
         said = " ".join(seen(w))
-        for text in (_("No printer is set up yet. Add one of those found nearby, below."),
-                     _("Nothing is waiting to be printed. What you print from any program shows here.")):
-            self.assertNotIn(text, said)
+        self.assertNotIn(_("No printer is set up yet"), said)
+        self.assertIn(_("It is not known: CUPS could not say."), said)
         fake.errors.clear()
         w.refresh()
         self.idle()
-        self.assertEqual(list(w.printer_lines.lines), ["a"])
-        self.assertIn(_("Nothing is waiting to be printed. What you print from any program shows here."), seen(w))
+        self.assertEqual(self.names(), ["a"])
+        self.assertNotIn(_("It is not known: CUPS could not say."), " ".join(seen(w)))
 
     def test_trouble_is_said_once_and_forgotten_when_it_ends(self):
         w = self.open()

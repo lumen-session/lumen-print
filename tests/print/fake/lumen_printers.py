@@ -4,8 +4,13 @@ The tests change what it holds, make a call fail (errors), or hold it back (gate
 import collections, os, threading, time
 
 ES = {"Ready": "Lista", "Printing": "Imprimiendo", "Stopped": "Detenida", "Out of paper": "Sin papel",
-      "Waiting": "En espera", "On hold": "En pausa", "Paper": "Papel", "Letter": "Carta", "Color": "Color",
-      "Black and white": "Blanco y negro", "Two sides": "Doble cara", "One side": "Una cara", "Both sides": "Dos caras"}
+      "Off or not answering": "Apagada o no responde", "Waiting": "En espera", "On hold": "En pausa", "Paper": "Papel",
+      "Letter": "Carta", "Black and white": "Blanco y negro", "Two sides": "Doble cara", "One side": "Una cara",
+      "Both sides": "Dos caras", "Quality": "Calidad", "High": "Alta", "Paper type": "Tipo de papel",
+      "Plain paper": "Papel normal", "Photo paper, glossy": "Papel fotográfico, brillante",
+      "Inkjet paper": "Papel para inyección de tinta", "Executive": "Ejecutivo", "Envelope No. 10": "Sobre n.º 10",
+      "Envelope DL": "Sobre DL", "Envelope C5": "Sobre C5", "Envelope Monarch": "Sobre Monarch", "in": "pulg.",
+      "%s, no margins": "%s, sin márgenes"}
 
 
 def _(text):
@@ -32,6 +37,7 @@ class NeedsDriver(PrintError):
 
 server, printer_list, job_list, near, deep, answers, option_list, driver_list = "running", [], [], [], [], {}, [], []
 errors, gates, calls = {}, {}, []
+said = {}           # {a printer's name: the state reasons it gives of itself}
 
 
 def reset():
@@ -39,7 +45,7 @@ def reset():
     server = "running"
     for held in gates.values():
         held.set()
-    for kept in (printer_list, job_list, near, deep, answers, option_list, driver_list, errors, gates, calls):
+    for kept in (printer_list, job_list, near, deep, answers, option_list, driver_list, errors, gates, calls, said):
         kept.clear()
 
 
@@ -119,6 +125,14 @@ def _options(name):
     return list(option_list)
 
 
+def _set_options(name, values):
+    option_list[:] = [o._replace(current=values.get(o.key, o.current)) for o in option_list]
+
+
+def _health(p):
+    return list(said.get(p.name, []))
+
+
 def _test_page(name):
     return 7
 
@@ -171,20 +185,47 @@ def set_default(name): return _call("set_default", name)
 def test_page(name): return _call("test_page", name)
 def options(name): return _call("options", name)
 def set_options(name, values): return _call("set_options", name, values)
+def health(p): return _call("health", p)
 def hold(id): return _call("hold", id)
 def release(id): return _call("release", id)
 def cancel(id): return _call("cancel", id)
 def retry(id): return _call("retry", id)
 
 
+def link(p):
+    return "usb" if p.uri.startswith("usb:") else "wifi" if p.model.endswith("W") else "network"
+
+
+def condition(p):
+    if p.state == "stopped" or not p.accepting:
+        return "fault"
+    return {"media-empty": "paper", "marker-supply-empty": "ink", "cover-open": "cover", "offline": "off"}.get(
+        next(iter(p.reasons), None), "printing" if p.state == "printing" else "ready")
+
+
 def state_text(p):
-    if "media-empty" in p.reasons:
-        return _("Out of paper")
+    if condition(p) in ("paper", "off"):
+        return _({"paper": "Out of paper", "off": "Off or not answering"}[condition(p)])
     return {"idle": _("Ready"), "printing": _("Printing")}.get(p.state, _("Stopped"))
 
 
 def job_text(job):
     return {"pending": _("Waiting"), "held": _("On hold"), "printing": _("Printing")}.get(job.state, _("Stopped"))
+
+
+def brother():
+    """What a Brother DCP-T510W lets choose."""
+    papers = [("Letter", _("Letter")), ("A4", "A4"), ("Legal", "Legal"), ("Oficio", "Oficio"), ("Folio", "Folio"),
+              ("A5", "A5"), ("A6", "A6"), ("Executive", _("Executive")), ("4x6", "4 × 6 " + _("in")),
+              ("5x7", "5 × 7 " + _("in")), ("5x8", "5 × 8 " + _("in")), ("Env10", _("Envelope No. 10")),
+              ("EnvC5", _("Envelope C5")), ("EnvDL", _("Envelope DL")), ("EnvMonarch", _("Envelope Monarch"))]
+    return [Option("PageSize", _("Paper"), papers + [(v + ".Borderless", _("%s, no margins") % t) for v, t in papers],
+                   "Letter"),
+            Option("ColorModel", _("Color"), [("RGB", _("Color")), ("Gray", _("Black and white"))], "RGB"),
+            Option("cupsPrintQuality", _("Quality"), [("Normal", _("Normal")), ("High", _("High"))], "Normal"),
+            Option("MediaType", _("Paper type"), [
+                ("Stationery", _("Plain paper")), ("PhotographicGlossy", _("Photo paper, glossy")),
+                ("StationeryInkjet", _("Inkjet paper")), ("Com.brother.bp71", "Brother BP71")], "Stationery")]
 
 
 def scene(name):
@@ -194,6 +235,22 @@ def scene(name):
         server = name
         return
     if name == "empty":
+        near.append(Found("Brother DCP-T510W", "ipp://Brother._ipp._tcp.local/", "network", "Brother DCP-T510W", True))
+        return
+    if name in ("ready", "printing", "paper", "off", "three"):
+        one = printer("Brother_DCP_T510W", "Brother DCP-T510W", default=True)
+        printer_list.append(one._replace(state="printing") if name == "printing" else one)
+        option_list.extend(brother())
+        near.append(Found("EPSON ET-2850 Series", "ipp://EPSON._ipp._tcp.local/", "network", "EPSON ET-2850", True))
+        if name == "printing":
+            now = time.time()
+            job_list.extend([Job(41, "Calendario Imprimible", one.name, "printing", [], 3411724, now - 90),
+                             Job(42, "Lista de compras.pdf", one.name, "pending", [], 81000, now - 30)])
+        if name in ("paper", "off"):
+            said[one.name] = ["media-empty" if name == "paper" else "offline"]
+        if name == "three":
+            printer_list.extend([printer("Laser", "HP LaserJet 1020", model="HP LaserJet 1020"),
+                                 printer("Canon", "Canon G3010", model="Canon G3010", reasons=["media-empty"])])
         return
     printer_list.extend([printer("Brother_DCP_T510W", "Brother DCP-T510W", default=True),
                          printer("Laser_office", "HP LaserJet 1020 (<b>office</b>)", "stopped", False, "HP LaserJet 1020",

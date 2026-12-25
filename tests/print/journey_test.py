@@ -84,9 +84,33 @@ class Case(unittest.TestCase):
         self.assertTrue(until(lambda: self.window.sheets and self.window.sheets[-1].get_mapped()))
         return self.window.sheets[-1]
 
+    def names(self):
+        return [p.name for p in self.window.printers or []]
+
     def line(self, name):
-        self.assertTrue(until(lambda: name in self.window.printer_lines.lines))
-        return self.window.printer_lines.lines[name]
+        """The header, with that printer in it."""
+        self.assertTrue(until(lambda: name in self.names()))
+        self.window.choose(name)
+        self.assertEqual(self.window.header.printer.name, name)
+        return self.window.header
+
+    def choice(self, key, value=None):
+        """What an option of the big printer says; with a value, presses it first."""
+        choices = self.window.choices
+        self.assertTrue(until(lambda: key in choices.pills and not choices.look.busy))
+        if value:
+            choices.pills[key].clicked()
+            self.assertTrue(until(choices.drawer.get_child_revealed))
+            self.picture("choosing-" + key)
+            button(choices.grid, next(text for v, text in choices.options[key].choices if v == value)).clicked()
+            self.idle()
+        return choices.pills[key].value.get_text()
+
+    def ways(self):
+        """Where printers are added: right there without any, and behind the + with one."""
+        if self.names():
+            self.window.show_adding(True)
+        return self.window
 
     def job(self, text, ms=15000):
         """The only line of the queue, once it says text."""
@@ -97,7 +121,7 @@ class Case(unittest.TestCase):
 
     def add(self):
         """The test's printer, by its address."""
-        button(self.window, _("Add by address")).clicked()
+        button(self.ways(), _("Add by address")).clicked()
         sheet = self.sheet()
         sheet.entry.set_text(JET)
         sheet.entry.activate()
@@ -119,29 +143,20 @@ class Case(unittest.TestCase):
 class First(Case):
     def test_from_adding_it_to_removing_it(self):
         w = self.window
-        self.assertTrue(w.no_printers.get_mapped())
+        self.assertEqual(w.header.title.get_text(), _("No printer is set up yet"))
         self.picture("empty")
         line = self.add()
         self.assertIn("Acme Jet 100", self.notice())
-        self.assertTrue(until(lambda: _("Default") in seen(line)))      # the first one is the default
+        self.assertTrue(until(lambda: _("Default") in line.detail.get_text()))      # the first one is the default
         self.assertIn(words("Ready"), seen(line))
         self.picture("added")
 
-        line.options.clicked()
-        sheet = self.sheet()
-        self.assertTrue(until(lambda: sheet.ready))
-        self.picture("options", sheet)
-        self.assertLessEqual({"PageSize", "ColorModel", "Duplex"}, set(sheet.combos))
-        for key, value in (("PageSize", "A5"), ("ColorModel", "Gray")):
-            self.assertTrue(sheet.combos[key][0].set_active_id(value), key)
-        sheet.save.clicked()
-        self.idle()
-        self.assertTrue(sheet.gone, sheet.message.get_text())
-        line.options.clicked()
-        sheet = self.sheet()
-        self.assertTrue(until(lambda: sheet.ready))
-        self.assertEqual([sheet.combos[k][0].get_active_id() for k in ("PageSize", "ColorModel")], ["A5", "Gray"])
-        sheet.destroy()
+        self.assertEqual(self.choice("PageSize", "A5"), "A5")
+        self.assertEqual(self.choice("ColorModel", "Gray"), words("Black and white"))
+        self.assertLessEqual({"PageSize", "ColorModel", "Duplex"}, set(w.choices.pills))
+        self.picture("options")
+        now = {o.key: o.current for o in cups.options("Acme_Jet_100")}
+        self.assertEqual((now["PageSize"], now["ColorModel"]), ("A5", "Gray"))
 
         line.test.clicked()
         self.job(words("Printing"))
@@ -149,20 +164,21 @@ class First(Case):
         self.picture("printing")
         self.assertTrue(until(lambda: not w.job_lines.lines, 40000))
         self.assertTrue(until(lambda: words("Ready") in seen(line)))
+        self.assertEqual(line.art.condition, "ready")
         self.assertEqual(len(os.listdir(WORK + "/printer")), 1)
 
         other = self.off("Laser")
         other.default.clicked()
         self.idle()
-        self.assertTrue(until(lambda: _("Default") in seen(other)))
-        self.assertNotIn(_("Default"), seen(line))
+        self.assertTrue(until(lambda: _("Default") in other.detail.get_text()))
+        self.assertNotIn(_("Default"), self.line("Acme_Jet_100").detail.get_text())
         self.assertIn("Default Laser", open(os.environ["HOME"] + "/.cups/lpoptions").read())
 
         line.remove_.clicked()
         self.picture("remove", self.sheet())
         button(self.sheet(), _("Remove")).clicked()
         self.idle()
-        self.assertTrue(until(lambda: list(w.printer_lines.lines) == ["Laser"]))
+        self.assertTrue(until(lambda: self.names() == ["Laser"]))
         self.assertEqual([p.name for p in cups.printers()], ["Laser"])
 
     def test_an_old_one_with_its_driver(self):
@@ -183,7 +199,7 @@ class First(Case):
         sheet.button.clicked()
         self.idle()
         self.assertTrue(sheet.gone, sheet.message.get_text())
-        self.assertIn("Generic PostScript Printer", seen(self.line("Old_Laser")))
+        self.assertIn("Generic PostScript Printer", self.line("Old_Laser").detail.get_text())
         self.assertEqual(w.found_lines.lines, {})
 
 
@@ -311,6 +327,15 @@ class Trouble(Case):
         self.picture("needs-driver", self.sheet())
 
 
+    def test_a_driverless_one_that_is_off_is_known_without_printing(self):
+        admin("lpadmin", "-p", "Gone", "-v", "ipp://127.0.0.1:%d/ipp/print" % closed_port(), "-m",
+              "drv:///sample.drv/generic.ppd", "-E")
+        line = self.line("Gone")
+        self.assertTrue(until(lambda: words("Off or not answering") in seen(line), 15000))
+        self.assertEqual(line.art.condition, "off")
+        self.picture("off-at-rest")
+
+
 class Server(Case):
     def test_cups_goes_silent_and_comes_back(self):
         line = self.off("Laser")
@@ -337,7 +362,7 @@ class Server(Case):
             self.picture("server")
             back()
             self.assertTrue(until(lambda: w.stack.get_visible_child_name() == "main", 20000), self.notice())
-            self.assertTrue(until(lambda: "Laser" in w.printer_lines.lines))
+            self.assertTrue(until(lambda: "Laser" in self.names()))
         self.assertEqual(self.notice(), "")
 
 

@@ -3,7 +3,7 @@
 
 Everything about CUPS is in lumen_printers. Whatever may wait runs in a thread and its answer comes back to GTK with
 GLib.idle_add, so the window never stops. Needs Python's GObject introspection, GTK 3 and pycups."""
-import collections, gettext, sys, threading, time, traceback, unicodedata
+import collections, functools, gettext, sys, threading, time, traceback, unicodedata
 
 sys.path.insert(0, "@pkgdatadir@")
 import gi
@@ -11,6 +11,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+import lumen_print_art as art
 import lumen_printers as cups
 from lumen_theme import theme
 
@@ -18,44 +19,110 @@ _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
 EVERY = 4           # seconds between looks at the printers and the queue
 TYPING = 300        # ms without a key before the drivers are searched
 LATE = 10           # seconds without an answer from CUPS before saying so
+HEALTH = 15         # seconds between questions to the printers themselves, that say if they are on
 SHOWN = 8000        # ms good news stays; what went wrong stays until closed
+MARGIN = 24
+WIDE = 600          # the window's width; it is as tall as what it shows
+SLIDE = 200         # ms something takes to come or go; GTK makes it none when animations are off
 CSS = """
-.print, .print viewport { background: %(bg)s; color: %(fg)s; }
-.print label, .print image, .print spinner { color: %(fg)s; text-shadow: none; }
-.print .section { font-weight: bold; font-size: 115%%; }
-.print .card { background: alpha(%(fg)s,.05); border: 1px solid alpha(%(fg)s,.1); border-radius: 12px; }
-.print .line { padding: 12px 14px; }
-.print .line:not(:first-child) { border-top: 1px solid alpha(%(fg)s,.1); }
-.print .name { font-weight: bold; }
-.print .hint { color: alpha(%(fg)s,.75); font-size: 92%%; }
-.print .empty { padding: 16px 14px; }
-.print .big { font-size: 150%%; font-weight: bold; }
-.print .badge { background: %(accent)s; color: %(on)s; border-radius: 9px; padding: 1px 9px; font-size: 85%%; }
-.print .notice { background: alpha(%(accent)s,.18); border-top: 1px solid alpha(%(accent)s,.6); padding: 8px 12px; }
-.print button { background: alpha(%(fg)s,.08); color: %(fg)s; border: 1px solid alpha(%(fg)s,.12); border-radius: 8px;
-  box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 4px 12px; }
-.print button:hover { background: alpha(%(fg)s,.16); }
-.print button:disabled label { color: alpha(%(fg)s,.4); }
-.print button.suggested { background: %(accent)s; }
-.print button.suggested label { color: %(on)s; }
+.print, .print viewport, .print scrolledwindow, .print stack { background: %(bg)s; color: %(fg)s; border: none; }
+.print label, .print spinner { color: %(fg)s; text-shadow: none; }
+.print .title { font-size: 210%%; font-weight: bold; }
+.print .state { font-size: 125%%; }
+.print .big { font-size: 165%%; font-weight: bold; }
+.print .section { font-weight: bold; font-size: 110%%; }
+.print .name { font-weight: bold; font-size: 105%%; }
+.print .hint { color: %(soft)s; }
+.print .card, .print .tile { background: %(card)s; border: 1px solid %(line)s; border-radius: 14px; }
+.print .line { padding: 13px 16px; }
+.print .row:not(:first-child) .line { border-top: 1px solid %(line)s; }
+.print .empty { padding: 18px; }
+.print .plate { background: %(raised)s; border-radius: 11px; min-width: 42px; min-height: 42px; color: %(soft)s; }
+.print .plate.busy { background: %(tint)s; color: %(mark)s; }
+
+.print button { background: %(raised)s; color: %(fg)s; border: 1px solid transparent; border-radius: 10px;
+  box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 7px 16px; min-height: 21px; transition: background 120ms; }
+.print button:hover { background: %(over)s; }
+.print button:active { background: %(line)s; }
+.print button:disabled, .print button:disabled label { color: alpha(%(fg)s,.4); }
+.print button.suggested, .print button.suggested label { color: %(on)s; }
+.print button.suggested { background: %(accent)s; font-weight: bold; }
+.print button.suggested:hover { background: %(accentover)s; }
 .print button.suggested:disabled { background: alpha(%(accent)s,.3); }
 .print button.suggested:disabled label { color: alpha(%(fg)s,.55); }
-.print button:focus, .print treeview:focus { outline: 2px solid %(accent)s; outline-offset: 1px; -gtk-outline-radius: 9px; }
-.print button.suggested:focus { outline-color: %(fg)s; outline-offset: -4px; -gtk-outline-radius: 5px; }
-.print entry { background: alpha(%(fg)s,.07); color: %(fg)s; border: 1px solid alpha(%(fg)s,.2); border-radius: 8px;
-  box-shadow: none; caret-color: %(fg)s; }
-.print entry:focus { border-color: %(accent)s; box-shadow: inset 0 0 0 1px %(accent)s; }
-.print entry selection { background: %(accent)s; color: %(on)s; }
-.print treeview { background: %(bg)s; color: %(fg)s; }
+.print button.danger, .print button.danger label { color: %(onred)s; }
+.print button.danger, .print button.danger:hover { background: %(red)s; font-weight: bold; }
+.print button.danger:disabled { background: alpha(%(red)s,.35); }
+.print button.round { border-radius: 18px; padding: 0; min-width: 34px; min-height: 34px; }
+.print button.flat { background: transparent; }
+.print button.flat:hover { background: %(raised)s; }
+.print button:focus { outline: 2px solid %(mark)s; outline-offset: 1px;
+  -gtk-outline-radius: 11px; }
+.print button.round:focus { outline-offset: -3px; -gtk-outline-radius: 16px; }
+.print button.suggested:focus, .print button.danger:focus { outline-color: %(fg)s; }
+
+.print button.pill { background: %(card)s; border: 1px solid %(line)s; border-radius: 14px; padding: 9px 11px 10px 12px; }
+.print button.pill:hover { background: %(raised)s; }
+.print button.pill.open { background: %(tint)s; border-color: %(mark)s; }
+.print button.pill .hint { font-size: 92%%; }
+.print button.pill .value { font-weight: bold; }
+.print button.pill:disabled .value { color: alpha(%(fg)s,.55); }
+.print button.pill:focus, .print button.tile:focus { -gtk-outline-radius: 15px; }
+.print button.choice { background: transparent; padding: 6px 11px; min-height: 20px; border-radius: 9px; }
+.print button.choice:hover { background: %(raised)s; }
+.print button.choice.chosen { background: %(tint)s; }
+.print button.choice.chosen label { font-weight: bold; }
+.print .tick { color: %(mark)s; }
+.print button.tile { padding: 10px 14px 10px 10px; }
+.print button.tile:hover { background: %(raised)s; }
+.print button.way { background: transparent; border: none; border-radius: 0; padding: 13px 16px; }
+.print button.way:hover { background: %(raised)s; }
+.print button.way:hover .plate { background: %(over)s; }
+.print button.way:not(:first-child) { border-top: 1px solid %(line)s; }
+.print button.way:first-child { border-radius: 13px 13px 0 0; }
+.print button.way:last-child { border-radius: 0 0 13px 13px; }
+.print button.way:focus { outline-offset: -4px; }
+
+.print .notice { background: %(goodtint)s; border-radius: 12px; padding: 6px 6px 6px 16px; }
+.print .notice.bad { background: %(badtint)s; }
+.print .notice .tick { color: %(green)s; }
+.print .notice.bad .tick { color: %(red)s; }
+.print popover, .print popover.background { background: %(menu)s; border: 1px solid %(line)s; border-radius: 14px;
+  padding: 6px; box-shadow: 0 2px 7px rgba(0,0,0,.25); }
+.print popover button { background: transparent; padding: 7px 14px 7px 10px; border-radius: 9px; }
+.print popover button:hover { background: %(over)s; }
+.print popover separator { background: %(line)s; min-height: 1px; margin: 5px 8px; padding: 0; }
+
+.print entry { background: %(card)s; color: %(fg)s; border: 1px solid %(line)s; border-radius: 10px;
+  box-shadow: none; caret-color: %(fg)s; min-height: 34px; padding: 0 12px; }
+.print entry:focus { border-color: %(mark)s; box-shadow: inset 0 0 0 1px %(mark)s; }
+.print entry image { color: %(soft)s; }
+.print entry selection, .print label selection { background: %(accent)s; color: %(on)s; }
+.print treeview { background: %(card)s; color: %(fg)s; }
+.print treeview:hover { background: %(raised)s; }
 .print treeview:selected { background: %(accent)s; color: %(on)s; }
-.print scrolledwindow.frame { border: 1px solid alpha(%(fg)s,.2); }
-.print combobox { -GtkComboBox-appears-as-list: 1; }
-/* the list of a combo box is a window of its own, outside .print */
-#gtk-combobox-popup-window treeview { background: %(bg)s; color: %(fg)s; }
-#gtk-combobox-popup-window treeview:hover, #gtk-combobox-popup-window treeview:selected {
-  background: %(accent)s; color: %(on)s; }
-#gtk-combobox-popup-window frame border { border-color: %(border)s; }
+.print .card scrolledwindow, .print .card viewport { background: transparent; }
+.print scrollbar { background: transparent; border: none; }
+.print scrollbar slider { background: alpha(%(fg)s,.3); border: 2px solid transparent; border-radius: 6px; min-width: 5px;
+  min-height: 24px; }
+.print scrollbar slider:hover { background: alpha(%(fg)s,.5); }
+.print undershoot, .print overshoot { background: none; border: none; box-shadow: none; }
+tooltip, tooltip.background { background: %(menu)s; border: 1px solid %(line)s; border-radius: 8px; box-shadow: none; }
+tooltip label, tooltip.background label { color: %(fg)s; text-shadow: none; }
 """
+
+
+@functools.lru_cache(maxsize=1)
+def colours():
+    return art.palette(theme())
+
+
+def styles(c):
+    """What CSS takes, from a palette."""
+    more = dict(c, over=art.mix(c["fg"], c["bg"], .18), accentover=art.mix(c["fg"], c["accent"], .12),
+                onred=max(((0, 0, 0), (1, 1, 1)), key=lambda t: art.contrast(t, c["red"])),
+                goodtint=art.mix(c["green"], c["bg"], .15), badtint=art.mix(c["red"], c["bg"], .16), menu=art.mix(c["fg"], c["bg"], .08 if c["dark"] else .02))
+    return {k: art.css(v) for k, v in more.items() if k != "dark"}
 
 
 def one_line(text):
@@ -64,17 +131,21 @@ def one_line(text):
                             "\u202d\u202e\u2066\u2067\u2068\u2069" else c for c in str(text or "")).split())
 
 
-def label(text="", css=None, wrap=False):
+def label(text="", css=None, wrap=False, middle=False):
     """Always text, never markup. In one line it is cut to what fits, and pointing at it shows it whole."""
-    w = Gtk.Label(label=text, xalign=0)
+    w = Gtk.Label(label=text, xalign=.5 if middle else 0)
     if css:
         w.get_style_context().add_class(css)
     if wrap:
         w.set_line_wrap(True)
         w.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        w.set_max_width_chars(60)
+        w.set_max_width_chars(46 if middle else 60)
+        if middle:
+            w.set_justify(Gtk.Justification.CENTER)
+            w.set_halign(Gtk.Align.CENTER)
     else:
         w.set_ellipsize(Pango.EllipsizeMode.END)
+        w.set_max_width_chars(44)       # what it asks for; it takes the room there is
     return w
 
 
@@ -112,6 +183,27 @@ def wide(child, *after, spacing=8):
     for c in after:
         c.set_valign(Gtk.Align.CENTER)
         b.pack_start(c, False, False, 0)
+    return b
+
+
+def classes(w, **wanted):
+    """classes(w, open=True): has the style class "open"."""
+    for name, on in wanted.items():
+        (w.get_style_context().add_class if on else w.get_style_context().remove_class)(name)
+
+
+def named(b, text, name=None):
+    """A button with no text of its own says it when it is pointed at, and to screen readers."""
+    b.set_tooltip_text(text)
+    b.get_accessible().set_name(name or text)
+    return b
+
+
+def plate(icon):
+    """An icon on a small square."""
+    b = box(css="plate")
+    b.pack_start(art.Icon(icon, 20), True, True, 0)
+    b.set_valign(Gtk.Align.CENTER)
     return b
 
 
@@ -245,7 +337,8 @@ class Focus:
         if self.last.get_mapped() and self.last.is_sensitive():
             self.last.grab_focus()
             return
-        if self.last.get_mapped():
+        around = self.last.get_ancestor(Gtk.Revealer)
+        if self.last.get_mapped() and (around is None or around.get_reveal_child()):
             return          # disabled while its action runs: it will be back
         for around in self.near:
             if around.get_mapped() and around.child_focus(Gtk.DirectionType.TAB_FORWARD):
@@ -254,79 +347,371 @@ class Focus:
 
 class Lines(Gtk.Box):
     """A card with a line for each thing. A line stays the same widget while its thing is there, so looking again
-    moves neither the scroll nor the keyboard's place."""
+    moves neither the scroll nor the keyboard's place. title: what the card is, over it."""
 
-    def __init__(self, make):
-        super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.get_style_context().add_class("card")
-        self.make, self.lines = make, {}
+    def __init__(self, make, title=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.make, self.lines, self.leaving = make, {}, set()
+        if title:
+            self.pack_start(label(title, "section"), False, False, 0)
+        self.card = box(vertical=True, spacing=0, css="card")
+        self.pack_start(self.card, False, False, 0)
         show_if(self, False)
 
     def fill(self, things):
         """things: [(key, whatever the line's show takes)], in order."""
-        keys = [key for key, _args in things]
+        keys, moving = [key for key, _args in things], self.get_mapped()
         for key in [k for k in self.lines if k not in keys]:
-            self.lines.pop(key).destroy()
+            self._leave(self.lines.pop(key))
         for place, (key, args) in enumerate(things):
             line = self.lines.get(key)
             if line is None:
                 line = self.lines[key] = self.make(key)
-                line.get_style_context().add_class("line")
-                self.pack_start(line, False, False, 0)
-                line.show_all()
-            if self.get_children()[place] is not line:
-                self.reorder_child(line, place)
+                classes(line, line=True)
+                line.row = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+                                        transition_duration=SLIDE if moving else 0)
+                classes(line.row, row=True)
+                line.row.add(line)
+                self.card.pack_start(line.row, False, False, 0)
+                line.row.show_all()
+            staying = [row for row in self.card.get_children() if row not in self.leaving]
+            if staying[place] is not line.row:
+                self.card.reorder_child(line.row, self.card.get_children().index(staying[place]))
             line.show_thing(*args)
+            line.row.set_reveal_child(True)
+        show_if(self, bool(things or self.leaving))
+
+    def _leave(self, line):
+        """It goes away in a moment, and meanwhile nothing in it can be pressed."""
+        row = line.row
+        self.leaving.add(row)
+        line.set_sensitive(False)
+
+        def gone(*_args):
+            if row in self.leaving:
+                self.leaving.remove(row)
+                row.destroy()
+                show_if(self, bool(self.lines or self.leaving))
+        row.set_transition_duration(SLIDE)
+        if self.get_mapped() and art.moves():
+            row.connect("notify::child-revealed", gone)
+            row.connect("unmap", gone)
+            row.set_reveal_child(False)
+        else:
+            gone()
+
+
+class Tiles(Gtk.Grid):
+    """The printers that are not the big one, two in a row; filled as Lines."""
+
+    def __init__(self, make):
+        super().__init__(row_spacing=10, column_spacing=10, column_homogeneous=True)
+        self.make, self.lines = make, {}
+        show_if(self, False)
+
+    def fill(self, things):
+        keys = [key for key, _args in things]
+        for key in [k for k in self.lines if k not in keys]:
+            self.lines.pop(key).destroy()
+        for place, (key, args) in enumerate(things):
+            tile = self.lines.get(key)
+            if tile is None:
+                tile = self.lines[key] = self.make(key)
+                self.add(tile)
+                tile.show_all()
+            alone = place == len(things) - 1 and place % 2 == 0
+            self.child_set(tile, left_attach=place % 2, top_attach=place // 2, width=2 if alone else 1)
+            tile.show_thing(*args)
         show_if(self, bool(things))
 
 
-class PrinterLine(Gtk.Box):
-    def __init__(self, window, name):
-        super().__init__(spacing=14)
-        self.owner, self.name, self.printer = window, name, None
-        key = ("printer", name)
-        icon = Gtk.Image(icon_name="printer", pixel_size=36, valign=Gtk.Align.START)
-        self.title, self.badge = label(css="name"), label(_("Default"), "badge")
-        self.state, self.warning = label(wrap=True), Gtk.Image(icon_name="dialog-warning-symbolic", valign=Gtk.Align.START)
-        self.detail = label(css="hint")
-        self.test = window.action(_("Test page"), key, self._test)
-        self.options = window.action(_("Options"), key, lambda: OptionsSheet(window, self.printer))
-        self.default = window.action(_("Make default"), key, lambda: window.act(key, lambda: cups.set_default(name)))
-        self.resume = window.action(_("Resume"), key, self._resume, admin=True, suggested=True)
-        self.remove_ = window.action(_("Remove"), key, lambda: RemoveSheet(window, self.printer), admin=True)
-        buttons = box(self.resume, self.test, self.options, self.default)
-        buttons.pack_end(self.remove_, False, False, 0)
-        buttons.set_margin_top(8)
-        words = box(box(self.title, self.badge), box(self.warning, self.state, spacing=6), self.detail, buttons,
-                    vertical=True, spacing=3)
-        self.pack_start(icon, False, False, 0)
-        self.pack_start(words, True, True, 0)
-        self.pack_start(window.spinner(key), False, False, 0)
-        for w in (self.badge, self.warning, self.detail, self.resume):
+def link_text(p):
+    return {"usb": _("USB"), "wifi": _("Wi-Fi"), "network": _("On the network")}.get(cups.link(p), "")
+
+
+class Header(Gtk.Overlay):
+    """The big printer: how it is, drawn and said, and what can be done with it."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.owner, self.printer = window, None
+        self.art = art.PrinterArt(colours())
+        self.title = label(css="title", middle=True)
+        self.dot, self.state = art.Dot(colours()), label(css="state", wrap=True, middle=True)
+        self.state.set_max_width_chars(38)
+        self.said = box(self.dot, self.state, window.spinner(self._key), spacing=8)
+        self.said.set_halign(Gtk.Align.CENTER)
+        self.detail = label(css="hint", middle=True)
+        self.resume = window.action(_("Resume"), self._key, self._resume, admin=True, suggested=True)
+        self.resume.set_halign(Gtk.Align.CENTER)
+        self.resume.set_margin_top(12)
+        words = box(self.title, self.said, self.detail, self.resume, vertical=True, spacing=5)
+        words.set_margin_top(4)
+        self.add(box(self.art, words, vertical=True, spacing=0))
+
+        self.plus = named(Gtk.Button(), _("Add a printer"))
+        self.plus.add(art.Icon("add"))
+        self.plus.connect("clicked", lambda *_: window.show_adding(True))
+        self.more = named(Gtk.Button(), _("More"))
+        self.more.add(art.Icon("more"))
+        self.more.connect("clicked", lambda *_: self.menu.popup())
+        for b in (self.plus, self.more):
+            classes(b, round=True)
+        self.corner = box(self.plus, self.more)
+        self.corner.set_halign(Gtk.Align.END)
+        self.corner.set_valign(Gtk.Align.START)
+        self.add_overlay(self.corner)
+
+        self.test = self._item("document", _("Print a test page"), self._test)
+        self.default = self._item("star", _("Make default"), lambda: window.act(
+            self._key(), functools.partial(cups.set_default, self.printer.name)))
+        self.remove_ = self._item("remove", _("Remove…"), lambda: RemoveSheet(window, self.printer), admin=True)
+        items = box(self.test, self.default, Gtk.Separator(), self.remove_, vertical=True, spacing=0)
+        items.show_all()
+        self.menu = Gtk.Popover(relative_to=self.more, position=Gtk.PositionType.BOTTOM)
+        self.menu.add(items)
+        for w in (self.resume, self.detail, self.default):
             show_if(w, False)
+
+    def _key(self):
+        return "printer", self.printer.name if self.printer else ""
+
+    def _item(self, icon, text, run, admin=False):
+        def chosen():
+            self.menu.popdown()
+            self.more.grab_focus()
+            run()
+        b = self.owner.action("", self._key, chosen, admin=admin)
+        b.add(box(art.Icon(icon), label(text), spacing=10))
+        b.get_accessible().set_name(text)
+        return b
 
     def show_thing(self, p, twin):
         self.printer = p
-        name = printer_name(p)
-        say(self.title, name)
-        say(self.state, one_line(cups.state_text(p)))
+        name, condition = printer_name(p), cups.condition(p)
+        text = one_line(cups.state_text(p))
+        self._show(name, condition, text)
         # two of the same model are told apart by the queue's name
         model = one_line(p.model)
-        say(self.detail, " · ".join(t for t in (model if model != name else "", one_line(p.name) if twin else "") if t))
+        say(self.detail, " · ".join(t for t in (_("Default") if p.default else "", link_text(p),
+                                                model if model != name else "", one_line(p.name) if twin else "") if t))
+        show_if(self.said, True)
         show_if(self.detail, bool(self.detail.get_text()))
-        show_if(self.badge, p.default)
         show_if(self.default, not p.default)
         show_if(self.resume, p.state == "stopped" or not p.accepting)
-        show_if(self.warning, p.state == "stopped" or not p.accepting)
-        for b in (self.test, self.options, self.default, self.resume, self.remove_):
-            b.get_accessible().set_name("%s: %s" % (b.get_label(), name))
+        show_if(self.corner, True)
+        self.resume.get_accessible().set_name("%s: %s" % (_("Resume"), name))
+
+    def show_none(self, text):
+        """Without a printer: the drawing and one sentence."""
+        self.printer = None
+        self._show(text, "none", "")
+        for w in (self.said, self.detail, self.resume, self.corner):
+            show_if(w, False)
+
+    def _show(self, title, condition, text):
+        none = condition == "none"
+        classes(self.title, title=not none, big=none)
+        say(self.title, title)
+        say(self.state, text)
+        self.art.show_condition(condition)
+        self.dot.show_condition(condition)
+        self.art.get_accessible().set_name(text)
 
     def _test(self):
-        said = _("A test page was sent to “%s”.") % self.owner.which(self.printer)
-        self.owner.act(("printer", self.name), lambda: cups.test_page(self.name), lambda _job: self.owner.notice(said))
+        name, said = self.printer.name, _("A test page was sent to “%s”.") % self.owner.which(self.printer)
+        self.owner.act(self._key(), lambda: cups.test_page(name), lambda _job: self.owner.notice(said))
 
     def _resume(self):
-        self.owner.act(("printer", self.name), lambda: cups.resume_printer(self.name), admin=True)
+        name = self.printer.name
+        self.owner.act(self._key(), lambda: cups.resume_printer(name), admin=True)
+
+
+class Tile(Gtk.Button):
+    """A printer that is not the big one: pressing it makes it that."""
+
+    def __init__(self, window, name):
+        super().__init__(hexpand=True)
+        classes(self, tile=True)
+        self.art = art.PrinterArt(colours(), 62, 46)
+        self.dot, self.title, self.state = art.Dot(colours(), 9), label(css="name"), label(css="hint")
+        for w in (self.title, self.state):
+            w.set_max_width_chars(18)
+        words = box(self.title, wide(self.state), vertical=True, spacing=3)
+        words.get_children()[1].pack_start(self.dot, False, False, 0)
+        words.get_children()[1].reorder_child(self.dot, 0)
+        words.set_valign(Gtk.Align.CENTER)
+        line = wide(words, spacing=12)
+        line.pack_start(self.art, False, False, 0)
+        line.reorder_child(self.art, 0)
+        self.add(line)
+        self.connect("clicked", lambda *_: window.choose(name))
+
+    def show_thing(self, p, twin):
+        name, condition, text = printer_name(p), cups.condition(p), one_line(cups.state_text(p))
+        say(self.title, name)
+        say(self.state, " · ".join(t for t in (text, _("Default") if p.default else "",
+                                               one_line(p.name) if twin else "") if t))
+        self.art.show_condition(condition)
+        self.dot.show_condition(condition)
+        self.get_accessible().set_name("%s: %s" % (name, self.state.get_text()))
+
+
+class Choices(Gtk.Box):
+    """What the big printer lets choose: a pill for each thing, that opens its choices under it. One press keeps the
+    new one."""
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.owner, self.of, self.failed = window, None, False
+        self.options, self.pills, self.open = {}, {}, None
+        self.look = Look(self._show)
+        self.row = Gtk.Box(spacing=8, homogeneous=True, height_request=60)
+        self.problem = label(css="hint", wrap=True, middle=True)
+        self.grid = Gtk.Grid(row_spacing=2, column_spacing=4, column_homogeneous=True, border_width=6)
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                         max_content_height=240, overlay_scrolling=True)
+        self.scroll.add(self.grid)
+        self.grid.set_focus_vadjustment(self.scroll.get_vadjustment())
+        card = box(self.scroll, css="card")
+        card.set_child_packing(self.scroll, True, True, 0, Gtk.PackType.START)
+        card.set_margin_top(8)
+        self.drawer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=SLIDE)
+        self.drawer.add(card)
+        for w in (self.row, self.problem, self.drawer):
+            self.pack_start(w, False, False, 0)
+        show_if(self.problem, False)
+        show_if(self, False)
+
+    def _key(self):
+        return "options", self.of[0] if self.of else ""
+
+    def show_printer(self, p):
+        """p: the big one, or None. Its options are asked for when it changes, and again if they could not be known."""
+        of = p and (p.name, p.uri)
+        if of == self.of and not (self.failed and not self.look.busy):
+            return
+        if of != self.of:
+            self.of = of
+            self._clear()
+            show_if(self.problem, False)
+            show_if(self.row, True)         # its room, so that the window does not jump when they come
+        show_if(self, of is not None)
+        if of:
+            self.look.ask(lambda: (of, cups.options(of[0])))
+
+    def _clear(self):
+        self.shut()
+        self.options = {}
+        for pill in self.pills.values():
+            pill.destroy()
+        self.pills = {}
+
+    def _show(self, answer, error):
+        self.failed = error is not None
+        if error is not None:
+            self._clear()
+            say(self.problem, explain(error))
+            show_if(self.problem, True)
+            show_if(self.row, False)
+            return
+        of, options = answer
+        if of != self.of:
+            return
+        show_if(self.problem, False)
+        show_if(self.row, True)
+        if [o.key for o in options] != list(self.options):
+            self._clear()
+        for o in options:
+            self.options[o.key] = o
+            if o.key not in self.pills:
+                self._make(o)
+            self._write(o.key)
+        for pill in self.pills.values():        # with many, the room is for the words
+            show_if(pill.arrow, len(self.pills) < 5)
+        show_if(self, bool(options))
+
+    def _make(self, o):
+        pill = self.pills[o.key] = Gtk.Button()
+        classes(pill, pill=True)
+        pill.value = label(css="value")
+        for w in (name := label(one_line(o.label), "hint"), pill.value):
+            w.set_max_width_chars(9)
+        words = box(name, pill.value, vertical=True, spacing=2)
+        words.set_valign(Gtk.Align.CENTER)
+        pill.arrow = art.Icon("open", 12)
+        pill.add(wide(words, pill.arrow, spacing=4))
+        pill.connect("clicked", lambda *_: self.shut() if self.open == o.key else self.unfold(o.key))
+        self.row.pack_start(pill, True, True, 0)
+        self.owner.watch(pill, lambda: pill.set_sensitive(self.owner.free(self._key(), False)))
+        pill.show_all()
+
+    def _write(self, key):
+        """In its pill, what is chosen."""
+        o = self.options[key]
+        text = next((one_line(t) for v, t in o.choices if v == o.current), "")
+        say(self.pills[key].value, text)
+        self.pills[key].get_accessible().set_name("%s: %s" % (one_line(o.label), text))
+
+    @staticmethod
+    def _mark(pill, opened):
+        classes(pill, open=opened)
+        pill.arrow.show_icon("shut" if opened else "open")
+
+    def unfold(self, key):
+        for other, pill in self.pills.items():
+            self._mark(pill, other == key)
+        self.open = key
+        o = self.options[key]
+        for old in self.grid.get_children():
+            old.destroy()
+        texts = [one_line(t) for _v, t in o.choices]
+        across = 2 if len(texts) in (2, 4) or max(map(len, texts)) > 27 else 3
+        chosen = None
+        for i, (value, _text) in enumerate(o.choices):
+            b, on = Gtk.Button(), value == o.current
+            words = label(texts[i])
+            words.set_max_width_chars(12)
+            tick = art.Icon("check", 14)
+            classes(tick, tick=True)
+            b.add(wide(words, *([tick] if on else [])))
+            classes(b, choice=True, chosen=on)
+            b.get_accessible().set_name(texts[i])
+            b.get_accessible().set_description(_("Chosen") if on else "")
+            b.connect("clicked", lambda _b, value=value: self.choose(key, value))
+            self.grid.attach(b, i % across, i // across, 1, 1)
+            chosen = b if on or chosen is None else chosen
+        self.grid.show_all()
+        self.scroll.get_vadjustment().set_value(0)
+        self.drawer.set_reveal_child(True)
+        chosen.grab_focus()         # the keyboard starts at what is chosen, and it comes into view
+
+    def shut(self):
+        """Closes the drawer; the keyboard goes back to its pill. Whether there was something to close."""
+        if self.open is None:
+            return False
+        pill, self.open = self.pills[self.open], None
+        self._mark(pill, False)
+        focus = self.owner.get_focus()
+        if focus is not None and focus.is_ancestor(self.drawer):
+            pill.grab_focus()
+        self.drawer.set_reveal_child(False)
+        return True
+
+    def choose(self, key, value):
+        of, before = self.of, self.options[key]
+        self.shut()
+        if value == before.current or not self.owner.free(self._key(), False):
+            return
+
+        def failed(text):
+            if self.of == of and key in self.options:
+                self.options[key] = before
+                self._write(key)
+            self.owner.fail(text)
+        self.options[key] = before._replace(current=value)      # at once; it goes back if it could not be kept
+        self._write(key)
+        self.owner.act(self._key(), lambda: cups.set_options(of[0], {key: value}), None, failed)
 
 
 class FoundLine(Gtk.Box):
@@ -337,9 +722,10 @@ class FoundLine(Gtk.Box):
         self.owner, self.sheet, self.found = window, sheet, None
         key = ("add", uri)
         self.title, self.detail = label(css="name"), label(css="hint")
-        self.button = window.action(_("Add"), key, self._add, admin=True)
+        self.button = window.action(_("Add"), key, self._add, admin=True, suggested=True)
         words = box(self.title, self.detail, vertical=True, spacing=3)
-        self.pack_start(Gtk.Image(icon_name="printer", pixel_size=28), False, False, 0)
+        self.pack_start(art.PrinterArt(colours(), 62, 46), False, False, 0)
+        words.set_valign(Gtk.Align.CENTER)
         self.pack_start(words, True, True, 0)
         self.pack_start(window.spinner(key), False, False, 0)
         self.button.set_valign(Gtk.Align.CENTER)
@@ -370,26 +756,43 @@ class JobLine(Gtk.Box):
         super().__init__(spacing=14)
         key = ("job", ident)
         self.title, self.detail = label(css="name"), label(css="hint")
-        self.pack_start(box(self.title, self.detail, vertical=True, spacing=3), True, True, 0)
+        self.plate, self.bar = plate("document"), art.Bar(colours())
+        self.bar.set_margin_top(6)
+        words = box(self.title, self.detail, self.bar, vertical=True, spacing=3)
+        words.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.plate, False, False, 0)
+        self.pack_start(words, True, True, 0)
         self.pack_start(window.spinner(key), False, False, 0)
-        self.buttons = {}
-        for name, text, call in (("hold", _("Hold"), cups.hold), ("release", _("Resume"), cups.release),
-                                 ("retry", _("Retry"), cups.retry), ("cancel", _("Cancel"), cups.cancel)):
-            b = self.buttons[name] = window.action(text, key, lambda call=call: window.act(key, lambda: call(ident)))
+        self.buttons, buttons = {}, box(spacing=4)
+        for name, icon, text, call in (("hold", "pause", _("Hold"), cups.hold), ("release", "play", _("Resume"), cups.release),
+                                       ("retry", "again", _("Retry"), cups.retry),
+                                       ("cancel", "close", _("Cancel"), cups.cancel)):
+            b = self.buttons[name] = window.action(text, key, lambda call=call: window.act(key, lambda: call(ident)),
+                                                   icon=icon)
             b.set_valign(Gtk.Align.CENTER)
-            self.pack_start(b, False, False, 0)
+            classes(b, flat=True)
+            buttons.pack_start(b, False, False, 0)
             show_if(b, name == "cancel")
+        self.pack_start(buttons, False, False, 0)
+        show_if(self.bar, False)
 
-    def show_thing(self, job, printer):
+    def show_thing(self, job, printer, p):
+        """printer: its name, if there are several; p: itself, if it is known."""
         title = one_line(job.title) or _("Untitled")
         say(self.title, title)
-        say(self.detail, " · ".join(t for t in (one_line(cups.job_text(job)), printer,
-                                                GLib.format_size(job.size) if job.size else "", when(job.created)) if t))
+        # it is only on its way while the printer waits for somebody
+        waits = job.state == "printing" and p is not None and cups.condition(p) not in ("ready", "printing")
+        running = job.state == "printing" and not waits
+        text = one_line(cups.state_text(p) if waits else cups.job_text(job))
+        say(self.detail, " · ".join(t for t in (text, printer, GLib.format_size(job.size) if job.size else "",
+                                                when(job.created)) if t))
+        show_if(self.bar, running)
+        classes(self.plate, busy=running)
         show_if(self.buttons["hold"], job.state == "pending")
         show_if(self.buttons["release"], job.state == "held")
         show_if(self.buttons["retry"], job.state == "stopped")
         for b in self.buttons.values():
-            b.get_accessible().set_name("%s: %s" % (b.get_label(), title))
+            b.get_accessible().set_name("%s: %s" % (b.get_tooltip_text(), title))
 
 
 class Sheet(Gtk.Dialog):
@@ -408,8 +811,11 @@ class Sheet(Gtk.Dialog):
         self.focus = Focus(self)
         presses.guard(self)
         self.body = self.get_content_area()
-        self.body.set_spacing(12)
-        self.body.set_border_width(16)
+        self.body.set_spacing(14)
+        self.body.set_border_width(20)
+        unused = self.get_action_area().get_parent()        # its buttons are in foot()
+        unused.set_no_show_all(True)
+        unused.hide()
         self.message = label(wrap=True)
         self.message.set_selectable(True)
         self.message.set_can_focus(False)
@@ -449,7 +855,7 @@ class RemoveSheet(Sheet):
         super().__init__(window, _("Remove the printer"))
         name = window.which(printer)
         key = ("printer", printer.name)
-        self.body.pack_start(label(_("Remove “%s”?") % name, "name", wrap=True), False, False, 0)
+        self.body.pack_start(label(_("Remove “%s”?") % name, "big", wrap=True), False, False, 0)
         self.body.pack_start(label(_("What it still had to print is cancelled. You can add it again later."), wrap=True),
                              False, False, 0)
 
@@ -461,62 +867,10 @@ class RemoveSheet(Sheet):
             window.search()
             window.notice(_("“%s” was removed.") % name)
         cancel = self.closer(_("Cancel"))
-        self.foot(window.spinner(key), cancel, window.action(_("Remove"), key, remove, admin=True, suggested=True))
+        self.foot(window.spinner(key), cancel, window.action(_("Remove"), key, remove, admin=True, danger=True))
         self.show_all()
         cancel.grab_focus()     # Enter, pressed without reading, removes nothing
         self.set_focus_visible(True)
-
-
-class OptionsSheet(Sheet):
-    """What the printer lets choose. Only what was changed is written."""
-
-    def __init__(self, window, printer):
-        super().__init__(window, _("Options of “%s”") % window.which(printer))
-        self.name, self.key, self.combos = printer.name, ("options", printer.name), {}
-        self.grid = Gtk.Grid(row_spacing=10, column_spacing=16)
-        self.wait = box(Gtk.Spinner(active=True), label(_("Asking the printer…")))
-        self.body.pack_start(self.wait, False, False, 0)
-        self.body.pack_start(self.grid, False, False, 0)
-        self.ready = False
-        self.save = window.action(_("Save"), self.key, self._save, suggested=True, allowed=lambda: self.ready)
-        self.foot(window.spinner(self.key), self.closer(_("Cancel")), self.save)
-        self.look = Look(self._show)
-        self.connect("destroy", lambda *_: self.look.close())
-        self.look.ask(lambda: cups.options(self.name))
-        self.show_all()
-
-    def _show(self, options, error):
-        show_if(self.wait, False)
-        if error is not None:
-            self.fail(explain(error))
-            return
-        if not options:
-            self.fail(_("This printer has nothing to choose."))
-            return
-        for row, o in enumerate(options):
-            combo = Gtk.ComboBoxText(hexpand=True)
-            combo.get_cells()[0].set_properties(ellipsize=Pango.EllipsizeMode.END, max_width_chars=36)
-            for value, text in o.choices:
-                combo.append(str(value), one_line(text))
-            combo.set_active_id(str(o.current))
-            name = label(one_line(o.label))
-            name.set_mnemonic_widget(combo)
-            combo.get_accessible().set_name(one_line(o.label))
-            self.grid.attach(name, 0, row, 1, 1)
-            self.grid.attach(combo, 1, row, 1, 1)
-            self.combos[o.key] = (combo, combo.get_active_id(), {str(v): v for v, _text in o.choices})
-        self.ready = True
-        self.grid.show_all()
-        self.owner.sync()
-        self.grid.child_focus(Gtk.DirectionType.TAB_FORWARD)
-
-    def _save(self):
-        changed = {key: values[combo.get_active_id()] for key, (combo, before, values) in self.combos.items()
-                   if combo.get_active_id() not in (None, before)}
-        if not changed:
-            self.destroy()
-            return
-        self.owner.act(self.key, lambda: cups.set_options(self.name, changed), lambda _answer: self.destroy(), self.fail)
 
 
 class AddressSheet(Sheet):
@@ -584,12 +938,15 @@ class DriverSheet(Sheet):
         self.store = Gtk.ListStore(str, str)
         self.view = Gtk.TreeView(model=self.store, headers_visible=False, enable_search=False)
         self.view.get_accessible().set_name(_("Drivers"))
-        self.view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END), text=1))
+        self.view.append_column(Gtk.TreeViewColumn("", Gtk.CellRendererText(
+            ellipsize=Pango.EllipsizeMode.END, xpad=8, ypad=6), text=1))
         self.view.get_selection().connect("changed", lambda *_: window.sync())
         self.view.connect("row-activated", lambda *_: self._add())
-        scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, border_width=6)
         scroll.add(self.view)
-        self.body.pack_start(scroll, True, True, 0)
+        card = box(css="card")
+        card.pack_start(scroll, True, True, 0)
+        self.body.pack_start(card, True, True, 0)
         self.count = label(css="hint")
         self.body.pack_start(self.count, False, False, 0)
         key = self.key = ("add", found.uri)
@@ -659,7 +1016,7 @@ class Printers(Gtk.Window):
     def __init__(self):
         super().__init__(title=_("Printers"), icon_name="printer")
         self.set_role("lumen-print")
-        self.set_default_size(700, 720)
+        self.set_resizable(False)       # it is as tall as what it shows
         self.get_style_context().add_class("print")
         self.busy = {}              # key of each action that runs -> whether it is the administrator's
         self.watched = {}           # widget -> what sets it by the actions that run
@@ -667,6 +1024,9 @@ class Printers(Gtk.Window):
         self.closing = False
         self.server, self.printers = None, None
         self.near, self.deep = [], []
+        self.raw, self.health, self.asked = [], {}, 0   # as CUPS says, and what each one that rests said of itself, and when
+        self.chosen = None          # the name of the big printer, if it is not the default
+        self.adding = False         # whether it shows how to add one
         self.trouble = None         # what looking at the printers failed with, already said
         self.found_problem = ""
         self.notice_timer = 0
@@ -674,24 +1034,36 @@ class Printers(Gtk.Window):
         presses.guard(self)
         self.state = Look(self._looked)
         self.nearby = Look(self._found)
+        self.doctor = Look(self._heard)
 
-        self.stack = Gtk.Stack()
-        waiting = box(Gtk.Spinner(active=True), label(_("Looking at the printers…")), vertical=True, spacing=12)
+        self.stack = Gtk.Stack(vhomogeneous=False, width_request=WIDE)
+        waiting = box(Gtk.Spinner(active=True, width_request=28, height_request=28),
+                      label(_("Looking at the printers…"), "hint", middle=True), vertical=True, spacing=14)
+        waiting.set_size_request(-1, 420)
         waiting.set_valign(Gtk.Align.CENTER)
         self.stack.add_named(waiting, "waiting")
         self.stack.add_named(self._server_page(), "server")
         self.stack.add_named(self._main_page(), "main")
         self.notice_text = label(wrap=True)
-        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
-        close.set_tooltip_text(_("Close"))
+        self.notice_icon = art.Icon("check")
+        classes(self.notice_icon, tick=True)
+        close = named(Gtk.Button(), _("Close"))
+        close.add(art.Icon("close", 14))
+        classes(close, round=True, flat=True)
         close.connect("clicked", lambda *_: self.notice(""))
-        self.notice_bar = wide(self.notice_text, close)
-        self.notice_bar.get_style_context().add_class("notice")
+        self.notice_bar = wide(self.notice_text, close, spacing=12)
+        self.notice_bar.pack_start(self.notice_icon, False, False, 0)
+        self.notice_bar.reorder_child(self.notice_icon, 0)
+        classes(self.notice_bar, notice=True)
+        self.notice_bar.set_margin_start(MARGIN)
+        self.notice_bar.set_margin_end(MARGIN)
+        self.notice_bar.set_margin_bottom(MARGIN - 4)
         page = box(vertical=True, spacing=0)
         page.pack_start(self.stack, True, True, 0)
         page.pack_start(self.notice_bar, False, False, 0)
         self.add(page)
         show_if(self.notice_bar, False)
+        self.connect("key-press-event", self._escape)
         self.connect("delete-event", self._close)
         self.connect("destroy", self._destroyed)
         self.refresh()
@@ -702,56 +1074,115 @@ class Printers(Gtk.Window):
     # --- the pages
 
     def _server_page(self):
-        self.server_title, self.server_text = label(css="big", wrap=True), label(wrap=True)
-        for w in (self.server_title, self.server_text):
-            w.set_xalign(.5)
-            w.set_justify(Gtk.Justification.CENTER)
-            w.set_max_width_chars(46)
+        drawing = art.PrinterArt(colours())
+        drawing.show_condition("off")
+        self.server_title, self.server_text = (label(css="big", wrap=True, middle=True),
+                                               label(css="hint", wrap=True, middle=True))
         self.server_button = self.action("", ("server",), self._fix_server, admin=True, suggested=True)
         line = box(self.server_button, self.spinner(("server",)))
         line.set_halign(Gtk.Align.CENTER)
-        page = box(Gtk.Image(icon_name="printer", pixel_size=96), self.server_title, self.server_text, line,
-                   vertical=True, spacing=16)
-        page.set_valign(Gtk.Align.CENTER)
-        page.set_border_width(24)
+        line.set_margin_top(10)
+        page = box(drawing, self.server_title, self.server_text, line, vertical=True, spacing=8)
+        page.set_border_width(MARGIN)
+        page.set_margin_bottom(12)
         return page
 
     def _main_page(self):
-        page = box(vertical=True, spacing=10)
-        page.set_border_width(18)
-
-        def section(title, lines, empty, *after):
-            """Its title and, under it, its lines or what to do when there are none."""
-            empty.get_style_context().add_class("empty")
-            card = wide(empty)
-            card.get_style_context().add_class("card")
-            page.pack_start(wide(label(title, "section"), *after), False, False, 0)
-            for w in (lines, card):
-                w.set_margin_bottom(12)
-                page.pack_start(w, False, False, 0)
-            return card
-        self.printer_lines = Lines(lambda name: PrinterLine(self, name))
-        self.printers_text, self.jobs_text = label(wrap=True), label(wrap=True)
-        self.no_printers = section(_("Set up"), self.printer_lines, self.printers_text)
-        self.found_lines = Lines(lambda uri: FoundLine(self, uri))
-        self.found_text = label(wrap=True)
-        self.found_spinner = Gtk.Spinner()
-        self.again = Gtk.Button(label=_("Search again"))
-        self.again.connect("clicked", lambda *_: self.search())
-        self.nothing_found = section(_("Found nearby"), self.found_lines, self.found_text, self.found_spinner, self.again)
-        address = Gtk.Button(label=_("Add by address"))
-        address.connect("clicked", lambda *_: AddressSheet(self))
-        deeper = self.action(_("Search deeper"), ("deep",), self._search_deeper, admin=True)
-        deeper.set_tooltip_text(_("Also finds older printers. It asks for your password."))
-        more = wide(label(_("Not listed?")), self.spinner(("deep",)), address, deeper)
-        more.set_margin_bottom(16)
-        page.pack_start(more, False, False, 0)
-        self.job_lines = Lines(lambda ident: JobLine(self, ident))
-        self.no_jobs = section(_("Queue"), self.job_lines, self.jobs_text)
-        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.header, self.choices = Header(self), Choices(self)
+        self.others = Tiles(lambda name: Tile(self, name))
+        self.job_lines = Lines(lambda ident: JobLine(self, ident), _("Queue"))
+        self.home = box(self.header, self.choices, self.others, self.job_lines, vertical=True, spacing=20)
+        page = box(self.home, self._adding_bar(), self._finder(), vertical=True, spacing=20)
+        page.set_border_width(MARGIN)
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
+                                         max_content_height=self._room())
         self.scroll.add(page)
         page.set_focus_vadjustment(self.scroll.get_vadjustment())      # Tab brings what it reaches into view
         return self.scroll
+
+    @staticmethod
+    def _room():
+        """How tall it may be: what the screen has, less its title and a panel."""
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        return max(360, int(monitor.get_workarea().height * .85)) if monitor else 700
+
+    def _adding_bar(self):
+        self.back = named(Gtk.Button(), _("Back"))
+        self.back.add(art.Icon("back"))
+        classes(self.back, round=True)
+        self.back.connect("clicked", lambda *_: self.show_adding(False))
+        self.adding_bar = box(self.back, label(_("Add a printer"), "big"), spacing=14)
+        show_if(self.adding_bar, False)
+        return self.adding_bar
+
+    def _finder(self):
+        """What was found nearby and the other ways to add one."""
+        self.found_lines = Lines(lambda uri: FoundLine(self, uri))
+        self.found_text = label(css="hint", wrap=True)
+        self.nothing_found = wide(self.found_text)
+        classes(self.nothing_found, card=True, empty=True)
+        self.found_spinner = Gtk.Spinner()
+        self.again = named(Gtk.Button(), _("Search again"))
+        self.again.add(art.Icon("again"))
+        classes(self.again, round=True, flat=True)
+        self.again.connect("clicked", lambda *_: self.search())
+        near = box(wide(label(_("Found nearby"), "section"), self.found_spinner, self.again), self.found_lines,
+                   self.nothing_found, vertical=True, spacing=8)
+
+        def way(button, icon, text, hint, *after):
+            words = box(label(text, "name"), label(hint, "hint"), vertical=True, spacing=3)
+            words.set_valign(Gtk.Align.CENTER)
+            button.add(wide(words, *after, art.Icon("forward"), spacing=14))
+            button.get_child().pack_start(plate(icon), False, False, 0)
+            button.get_child().reorder_child(button.get_child().get_children()[-1], 0)
+            classes(button, way=True)
+            button.get_accessible().set_name(text)
+            return button
+        address = Gtk.Button()
+        address.connect("clicked", lambda *_: AddressSheet(self))
+        ways = box(way(address, "address", _("Add by address"), _("For one that is on the network and is not listed.")),
+                   way(self.action("", ("deep",), self._search_deeper, admin=True), "search", _("Search deeper"),
+                       _("Also finds older printers. It asks for your password."), self.spinner(("deep",))),
+                   vertical=True, spacing=0, css="card")
+        self.finder = box(near, ways, vertical=True, spacing=14)
+        return self.finder
+
+    def show_adding(self, adding):
+        """Goes to how to add a printer, or back."""
+        if adding == self.adding:
+            return
+        self.adding = adding
+        self.choices.shut()
+        if adding and not self.nearby.busy:
+            self.search()
+        self._show_parts()
+        self.scroll.get_vadjustment().set_value(0)
+        (self.back if adding else self.header.plus).grab_focus()
+
+    def _show_parts(self):
+        """Without a printer, how to add one is right there."""
+        adding = self.adding and bool(self.printers)
+        show_if(self.home, not adding)
+        show_if(self.adding_bar, adding)
+        show_if(self.finder, adding or not self.printers)
+
+    def _escape(self, _window, event):
+        if event.keyval != Gdk.KEY_Escape or self.header.menu.get_visible():
+            return False
+        if self.choices.shut():
+            return True
+        if self.adding:
+            self.show_adding(False)
+            return True
+        return False
+
+    def choose(self, name):
+        """Makes a printer the big one."""
+        self.chosen = name
+        self.show_printers()
+        self.scroll.get_vadjustment().set_value(0)
+        self.header.more.grab_focus()
 
     # --- buttons and what they start
 
@@ -761,21 +1192,25 @@ class Printers(Gtk.Window):
         change()
         return widget
 
-    def action(self, text, key, run, admin=False, suggested=False, allowed=lambda: True):
+    def action(self, text, key, run, admin=False, suggested=False, danger=False, icon=None, allowed=lambda: True):
         """A button that is disabled while its action runs; an administrator's, while any of those does: two
-        questions for the password at once would be a riddle."""
-        b = Gtk.Button(label=text)
-        if suggested:
-            b.get_style_context().add_class("suggested")
+        questions for the password at once would be a riddle. key may be a function, for one whose thing changes; icon:
+        in the place of its text."""
+        b = Gtk.Button(label=text) if text and not icon else Gtk.Button()
+        if icon:
+            named(b, text).add(art.Icon(icon))
+        classes(b, suggested=suggested, danger=danger, round=bool(icon))
         b.connect("clicked", lambda *_: run())
-        return self.watch(b, lambda: b.set_sensitive(self.free(key, admin) and allowed()))
+        return self.watch(b, lambda: b.set_sensitive(self.free(key() if callable(key) else key, admin)
+                                                       and allowed()))
 
     def spinner(self, key):
         s = Gtk.Spinner(valign=Gtk.Align.CENTER)
 
         def change():
-            s.set_property("active", key in self.busy)
-            show_if(s, key in self.busy)
+            busy = (key() if callable(key) else key) in self.busy
+            s.set_property("active", busy)
+            show_if(s, busy)
         return self.watch(s, change)
 
     def free(self, key, admin):
@@ -845,6 +1280,8 @@ class Printers(Gtk.Window):
             # the deeper search may know it by another address
             self.deep = [f for f in self.deep if f.uri != found.uri and not (
                 f.kind == found.kind == "network" and found_name(f) == found_name(found))]
+            self.chosen = name
+            self.show_adding(False)
             self.show_found()
             self.search()
             self.notice(_("“%s” is ready to use.") % found_name(found))
@@ -908,8 +1345,8 @@ class Printers(Gtk.Window):
             self.troubled(explain(error))
             if self.server is None:
                 self.server = ""
-                for w in (self.printers_text, self.jobs_text):
-                    say(w, _("It is not known: CUPS could not say."))
+                self.header.show_none(_("It is not known: CUPS could not say."))
+                self._show_parts()
                 self.show_page("main")
                 self.search()
             return
@@ -921,20 +1358,67 @@ class Printers(Gtk.Window):
             self._show_server()
             return
         if before != "running":
+            self.choices.show_printer(None)     # they are asked for again
             self.search()
         self.show_page("main")
-        self.printers = printers
-        names = {p.name: printer_name(p) for p in printers}
-        twins = repeated(names.values())
-        self.printer_lines.fill([(p.name, (p, names[p.name] in twins)) for p in printers])
-        say(self.printers_text, _("No printer is set up yet. Add one of those found nearby, below."))
-        show_if(self.no_printers, not printers)
-        which = {p.name: self.which(p) for p in printers}
-        self.job_lines.fill([(j.id, (j, which.get(j.printer) or one_line(j.printer))) for j in jobs])
-        say(self.jobs_text, _("Nothing is waiting to be printed. What you print from any program shows here."))
-        show_if(self.no_jobs, not jobs)
+        self.raw = printers
+        # one that has printed meanwhile is not as it was
+        self.health = {p.uri: self.health[p.uri] for p in printers if p.state == "idle" and p.uri in self.health}
+        self.show_printers()
+        which = {p.name: self.which(p) if len(printers) > 1 else "" for p in self.printers}
+        by_name = {p.name: p for p in self.printers}
+        self.job_lines.fill([(j.id, (j, which.get(j.printer, one_line(j.printer)), by_name.get(j.printer)))
+                             for j in jobs])
         self.show_found()
         self.sync()
+        self._ask_health()
+
+    def show_printers(self):
+        """The big one: what was pressed, or else the default; and the others."""
+        self.printers = [p._replace(reasons=p.reasons + (self.health.get(p.uri) or [])) if p.state == "idle" else p
+                         for p in self.raw]
+        twins = repeated(printer_name(p) for p in self.printers)
+        by_name = {p.name: p for p in self.printers}
+        big = by_name.get(self.chosen) or next((p for p in self.printers if p.default), None) or next(
+            iter(self.printers), None)
+        if big:
+            self.header.show_thing(big, printer_name(big) in twins)
+        else:
+            self.adding = False
+            self.header.show_none(_("No printer is set up yet"))
+        self.choices.show_printer(big)
+        self.others.fill([(p.name, (p, printer_name(p) in twins)) for p in self.printers if p is not big])
+        self._show_parts()
+        self.sync()
+
+    def _ask_health(self):
+        """Asks the printers that rest how they are: CUPS does not know if one was turned off since it printed."""
+        resting = [p for p in self.raw if p.state == "idle"]
+        new = any(p.uri not in self.health for p in resting)
+        if resting and not self.doctor.busy and (new or time.monotonic() - self.asked >= HEALTH):
+            self.asked = time.monotonic()
+            self.doctor.ask(lambda: self._health(resting))
+
+    @staticmethod
+    def _health(printers):
+        """In a thread, and one more for each: {address: what it says}."""
+        said = {p.uri: None for p in printers}
+
+        def ask(p):
+            said[p.uri] = cups.health(p)
+        threads = [threading.Thread(target=ask, args=(p,), daemon=True) for p in printers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return said
+
+    def _heard(self, said, error):
+        if error is not None:
+            explain(error)
+            return
+        self.health = {p.uri: said[p.uri] for p in self.raw if p.state == "idle" and p.uri in said}
+        self.show_printers()
 
     def show_page(self, name):
         if self.stack.get_visible_child_name() != name:
@@ -996,7 +1480,9 @@ class Printers(Gtk.Window):
             GLib.source_remove(self.notice_timer)
             self.notice_timer = 0
         say(self.notice_text, text)
+        classes(self.notice_bar, bad=stays)
         show_if(self.notice_bar, bool(text))
+        self.notice_icon.show_icon("alert" if stays else "check")
         if text and not stays:
             self.notice_timer = GLib.timeout_add(SHOWN, self._notice_old)
 
@@ -1023,7 +1509,8 @@ class Printers(Gtk.Window):
     def _destroyed(self, *_args):
         self.closing = True
         self.state.close()
-        self.nearby.close()
+        for look in (self.nearby, self.doctor, self.choices.look):
+            look.close()
         for timer in (self.timer, self.notice_timer):
             if timer:
                 GLib.source_remove(timer)
@@ -1035,7 +1522,7 @@ class Printers(Gtk.Window):
 def dress():
     """Lumen's look, for every window of the program."""
     css = Gtk.CssProvider()
-    css.load_from_data((CSS % theme()).encode())
+    css.load_from_data((CSS % styles(colours())).encode())
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
 

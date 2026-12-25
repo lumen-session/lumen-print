@@ -31,9 +31,6 @@ msgstr "Encuentra también impresoras más antiguas. Pide tu contraseña."
 msgid "Asking at that address…"
 msgstr "Preguntando en esa dirección…"
 
-msgid "Asking the printer…"
-msgstr "Preguntando a la impresora…"
-
 msgid "By USB"
 msgstr "Por USB"
 
@@ -93,24 +90,8 @@ msgstr "No se encontró ninguna otra impresora. Comprueba que esté encendida y 
 msgid "No printer answers at “%s”. Check the address and that the printer is on."
 msgstr "Ninguna impresora responde en «%s». Comprueba la dirección y que la impresora esté encendida."
 
-msgid "No printer is set up yet. Add one of those found nearby, below."
-msgstr "Todavía no hay ninguna impresora configurada. Añade una de las encontradas cerca, aquí abajo."
-
-msgid "Not listed?"
-msgstr "¿No aparece?"
-
-msgid "Nothing is waiting to be printed. What you print from any program shows here."
-msgstr "No hay nada esperando a imprimirse. Lo que imprimas desde cualquier programa aparecerá aquí."
-
 msgid "On the network"
 msgstr "En la red"
-
-msgid "Options"
-msgstr "Opciones"
-
-#, python-format
-msgid "Options of “%s”"
-msgstr "Opciones de «%s»"
 
 msgid "Printers"
 msgstr "Impresoras"
@@ -140,9 +121,6 @@ msgstr "Reanudar"
 msgid "Retry"
 msgstr "Reintentar"
 
-msgid "Save"
-msgstr "Guardar"
-
 msgid "Search"
 msgstr "Buscar"
 
@@ -155,9 +133,6 @@ msgstr "Buscar a fondo"
 msgid "Searching…"
 msgstr "Buscando…"
 
-msgid "Set up"
-msgstr "Configuradas"
-
 #, python-format
 msgid "Something went wrong: %s"
 msgstr "Algo salió mal: %s"
@@ -165,17 +140,11 @@ msgstr "Algo salió mal: %s"
 msgid "Start it"
 msgstr "Iniciarlo"
 
-msgid "Test page"
-msgstr "Página de prueba"
-
 msgid "The deeper search found no other printer."
 msgstr "La búsqueda a fondo no encontró ninguna otra impresora."
 
 msgid "This computer needs CUPS, the program that talks to printers."
 msgstr "Este equipo necesita CUPS, el programa que habla con las impresoras."
-
-msgid "This printer has nothing to choose."
-msgstr "Esta impresora no tiene nada que elegir."
 
 msgid "Type the printer's address. It is in the network menu of its own screen, or in the page it prints about itself."
 msgstr "Escribe la dirección de la impresora. Está en el menú de red de su propia pantalla, o en la página que imprime sobre sí misma."
@@ -426,6 +395,12 @@ msgstr "Ejecutivo"
 msgid "Tabloid"
 msgstr "Tabloide"
 
+msgid "Oficio"
+msgstr "Oficio"
+
+msgid "Folio"
+msgstr "Folio"
+
 msgid "Envelope No. 10"
 msgstr "Sobre n.º 10"
 
@@ -510,3 +485,36 @@ msgstr "En espera"
 
 msgid "On hold"
 msgstr "En pausa"
+
+msgid "Test page"
+msgstr "Página de prueba"
+
+msgid "Print a test page"
+msgstr "Imprimir una página de prueba"
+
+msgid "Remove…"
+msgstr "Quitar…"
+
+msgid "Add a printer"
+msgstr "Añadir una impresora"
+
+msgid "Back"
+msgstr "Volver"
+
+msgid "More"
+msgstr "Más"
+
+msgid "USB"
+msgstr "USB"
+
+msgid "Wi-Fi"
+msgstr "Wi-Fi"
+
+msgid "Chosen"
+msgstr "Elegido"
+
+msgid "For one that is on the network and is not listed."
+msgstr "Para una que está en la red y no aparece."
+
+msgid "No printer is set up yet"
+msgstr "Todavía no hay ninguna impresora"

@@ -28,7 +28,7 @@ python3 -B -W ignore::DeprecationWarning "$HERE/window_test.py" "$PREFIX/bin/lum
 [ $r = 0 ] || cat "$WORK/tests"
 ok $r "the window's own tests"
 ! grep -E 'CRITICAL|Gtk-WARNING' "$WORK/tests"; ok $? "without a complaint from GTK"
-for scene in full empty stopped missing; do
+for scene in full three printing empty stopped missing; do
   FAKE_PRINT=$scene python3 -B -W ignore::DeprecationWarning "$HERE/fake/run.py" "$PREFIX/bin/lumen-print" 2>"$WORK/err" &
   pid=$!
   until_ opened; ok $? "$scene: the window opens"
