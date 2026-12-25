@@ -474,6 +474,35 @@ class Actions(Case):
         self.idle()
         self.assertTrue(w.get_focus() and w.get_focus().is_ancestor(line))
 
+    def test_an_open_menu_is_of_the_printer_it_was_opened_on(self):
+        fake.printer_list += [fake.printer("a", default=True), fake.printer("b")]
+        w = self.open()
+        h = w.header
+
+        def opened():
+            h.more.clicked()
+            self.assertTrue(until(h.test.get_mapped))
+            run_for(300)
+            w.refresh()
+            self.idle()
+            self.assertTrue(h.menu.get_visible())           # looking again does not close it
+        opened()
+        fake._set_default("b")
+        w.refresh()
+        self.idle()
+        self.assertEqual((h.printer.name, h.menu.get_visible(), h.test.get_mapped()), ("b", False, False))
+        opened()
+        fake._remove("b")
+        w.refresh()
+        self.idle()
+        self.assertEqual((h.printer.name, h.menu.get_visible()), ("a", False))
+        opened()
+        fake._remove("a")
+        w.refresh()
+        self.idle()
+        self.assertFalse(h.menu.get_visible())
+        self.assertEqual(fake.asked("test_page"), [])
+
     def test_remove_asks_first(self):
         fake.printer_list.append(fake.printer("a"))
         w = self.open()
@@ -758,7 +787,64 @@ class Options(Case):
     def test_a_printer_with_nothing_to_choose(self):
         fake.printer_list.append(fake.printer("a"))
         w = self.open()
-        self.assertTrue(until(lambda: not w.choices.get_visible()))
+        self.assertTrue(until(lambda: seen(w.choices) == [_("This printer has nothing to choose.")]), seen(w.choices))
+        self.assertFalse(w.choices.row.get_visible())
+
+    def test_one_changed_elsewhere_is_seen(self):
+        w = self.options()
+        fake.option_list[0] = fake.option_list[0]._replace(current="Letter")
+        w.refresh()
+        self.assertTrue(until(lambda: self.shown()[0] == "Letter", 3000), self.shown())
+        # and at once when its pill is opened, so pressing what it says is never a mistake
+        fake.option_list[0] = fake.option_list[0]._replace(current="A4")
+        w.choices.pills["PageSize"].clicked()
+        self.assertTrue(until(lambda: self.shown()[0] == "A4", 1000), self.shown())
+        chosen = [b.get_accessible().get_name() for b in inside(w.choices.grid, Gtk.Button)
+                  if b.get_style_context().has_class("chosen")]
+        self.assertEqual((chosen, w.get_focus().get_accessible().get_name()), (["A4"], "A4"))
+        self.press(w.choices.grid, "Letter")
+        self.idle()
+        self.assertEqual(fake.asked("set_options"), [("a", {"PageSize": "Letter"})])
+
+    def test_coming_back_while_a_change_is_kept(self):
+        w = self.options(fake.printer("a", default=True), fake.printer("b"))
+        gate = fake.hold_back("set_options")
+        keep = fake._set_options
+        self.addCleanup(setattr, fake, "_set_options", keep)
+        fake._set_options = lambda *args: gate.wait(20) and keep(*args)     # CUPS has the old one until then
+        self.pick("PageSize", "Letter")
+        self.big("b")
+        self.assertTrue(until(lambda: w.choices.pills and not w.choices.look.busy))
+        self.assertEqual(self.shown()[0], "A4")
+        self.big("a")
+        self.assertTrue(until(lambda: w.choices.pills and not w.choices.look.busy))
+        self.assertEqual(self.shown()[0], "Letter")
+        gate.set()
+        self.idle()
+        self.assertTrue(until(lambda: not w.choices.look.busy))
+        self.assertEqual((self.shown()[0], fake.option_list[0].current), ("Letter", "Letter"))
+
+    def test_an_error_reading_them_again_leaves_them(self):
+        w = self.options()
+        fake.errors["options"] = fake.PrintError("busy")
+        times = len(fake.asked("options"))
+        w.refresh()
+        self.assertTrue(until(lambda: len(fake.asked("options")) > times and not w.choices.look.busy))
+        self.assertEqual((self.shown(), "busy" in seen(w.choices)), (["A4", "No", ""], False))
+
+    def test_the_pill_of_two_sides_says_the_edge(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.option_list += fake.brother() + [Option("Duplex", "Two sides", [
+            ("None", "One side"), ("DuplexNoTumble", "Both sides, turned on the long edge"),
+            ("DuplexTumble", "Both sides, turned on the short edge")], "DuplexTumble")]
+        w = self.open()
+        self.assertTrue(until(lambda: w.choices.pills))
+        run_for(200)
+        pill = w.choices.pills["Duplex"]
+        self.assertEqual(pill.value.get_text(), fake.brief("DuplexTumble", ""))
+        self.assertFalse(pill.value.get_layout().is_ellipsized())
+        self.assertEqual(pill.value.get_tooltip_text(), "Both sides, turned on the short edge")
+        self.assertIn("Both sides, turned on the short edge", pill.get_accessible().get_name())
 
     def test_closing_while_they_are_asked(self):
         fake.printer_list.append(fake.printer("a"))
@@ -799,10 +885,43 @@ class Health(Case):
         fake.said["a"] = ["offline"]
         w = self.open()
         self.assertTrue(until(lambda: w.header.art.condition == "off"))
-        fake.printer_list[0] = fake.printer("a", state="printing")
+        fake.printer_list[0] = fake.printer("a", state="printing", reasons=["cups-waiting-for-job-completed"])
         w.refresh()
         self.idle()
         self.assertEqual((w.header.art.condition, w.health), ("printing", {}))
+
+    def test_one_known_to_be_off_does_not_seem_to_print(self):
+        fake.printer_list.append(fake.printer("a"))
+        fake.said["a"] = ["offline"]
+        w = self.open()
+        self.assertTrue(until(lambda: w.header.art.condition == "off"))
+        fake.job_list.append(Job(1, "job", "a", "printing", [], 10, 0))
+        with mock.patch.object(program, "UNSURE", 1, create=True):
+            for reasons in ([], ["connecting-to-device"]):
+                fake.printer_list[0] = fake.printer("a", state="printing", reasons=reasons)
+                w.refresh()
+                self.idle()
+                self.assertEqual((w.header.art.condition, w.header.art.moving), ("off", False), reasons)
+                self.assertFalse(w.job_lines.lines[1].bar.get_visible())
+            run_for(1100)
+            fake.printer_list[0] = fake.printer("a", state="printing")
+            w.refresh()
+            self.idle()
+            self.assertEqual(w.header.art.condition, "printing")        # not for ever: CUPS says nothing is wrong
+
+    def test_the_question_ends_with_the_window(self):
+        fake.printer_list.append(fake.printer("a"))
+        gate, asked = fake.hold_back("health"), []
+        ask = fake.health
+        self.addCleanup(setattr, fake, "health", ask)
+        fake.health = lambda p, stop=None: asked.append(stop) or ask(p)
+        w = self.open()
+        self.assertTrue(until(lambda: asked))
+        self.assertFalse(asked[0].stopped)
+        w.close()
+        self.assertTrue(until(lambda: w.state.closed))
+        self.assertTrue(asked[0].stopped)
+        gate.set()
 
     def test_a_slow_one_holds_nothing_back(self):
         fake.printer_list.append(fake.printer("a"))
@@ -857,6 +976,70 @@ class Look(Case):
         self.idle()
         run_for(400)
         self.assertLess(w.get_size()[1], 900)           # and never more than the screen
+
+    def test_what_is_opened_is_seen_whole(self):
+        """Also when the window cannot be taller, and with the page scrolled away."""
+        fake.printer_list.append(fake.printer("a"))
+        fake.option_list.extend(fake.brother())
+        room = program.Printers._room()
+        for jobs, moves, tall, start in ((4, True, room, 1), (4, False, room, 1), (12, True, room, 1),
+                                         (2, True, 510, 0), (2, False, 510, 0), (0, True, 400, 0)):
+            with self.subTest(jobs=jobs, moves=moves, tall=tall), \
+                    mock.patch.object(program.Printers, "_room", staticmethod(lambda tall=tall: tall)):
+                self.moving(moves)
+                fake.job_list[:] = [Job(i, "job", "a", "pending", [], 10, 0) for i in range(jobs)]
+                w = self.open()
+                self.assertTrue(until(lambda: w.choices.pills))
+                run_for(400)
+                c, place = w.choices, w.scroll.get_vadjustment()
+                place.set_value(place.get_upper() * start)
+                c.pills["PageSize"].clicked()
+                self.assertTrue(until(c.drawer.get_child_revealed))
+                run_for(200)
+                self.assertEqual(c.drawer.get_allocated_height(), c.drawer.get_preferred_height()[1])
+                for part in (c.pills["PageSize"], w.get_focus(), c.drawer):
+                    _x, top = part.translate_coordinates(w.scroll, 0, 0)
+                    self.assertGreaterEqual(top, 0)
+                    self.assertLessEqual(top + part.get_allocated_height(), w.scroll.get_allocated_height())
+                self.assertEqual(w.get_focus().get_accessible().get_name(), fake.brother()[0].choices[0][1])
+                w.destroy()
+
+    def test_large_letters_have_the_room_they_need(self):
+        settings = Gtk.Settings.get_default()
+        self.addCleanup(settings.set_property, "gtk-font-name", settings.get_property("gtk-font-name"))
+        fake.scene("ready")
+        widths = []
+        for font in ("Sans 9", "Sans 10", "Sans 14"):
+            settings.set_property("gtk-font-name", font)
+            w = self.open()
+            self.assertTrue(until(lambda: w.choices.pills))
+            run_for(300)
+            widths.append(w.get_size()[0])
+            for pill in w.choices.pills.values():
+                for text in inside(pill, Gtk.Label):
+                    self.assertFalse(text.get_layout().is_ellipsized(), (font, text.get_text()))
+            w.show_adding(True)
+            run_for(300)
+            for text in inside(w.finder, Gtk.Label):
+                if text.get_mapped():
+                    self.assertFalse(text.get_layout().is_ellipsized(), (font, text.get_text()))
+            w.destroy()
+        self.assertEqual(widths[:2], [600, 600])
+        self.assertLessEqual(widths[2], 1000)           # the screen's
+
+    def test_a_long_name_leaves_a_job_its_size_and_hour(self):
+        fake.printer_list += [fake.printer("a", "HP Color LaserJet Pro MFP M479fdw of the office on the second floor"),
+                              fake.printer("b", "HP")]
+        fake.job_list += [Job(1, "job", "a", "stopped", [], 1200000, 1700000000), Job(2, "job", "b", "held", [], 900, 1700000000)]
+        w = self.open()
+        run_for(300)
+        self.assertEqual(w.get_size()[0], 600)
+        for ident, cut in ((1, True), (2, False)):
+            words = [t for t in inside(w.job_lines.lines[ident], Gtk.Label) if t.get_mapped()]
+            size = next(t for t in words if GLib.format_size(fake.job_list[ident - 1].size) in t.get_text())
+            self.assertIn(program.when(1700000000), size.get_text())
+            self.assertFalse(size.get_layout().is_ellipsized(), size.get_text())
+            self.assertEqual(any(t.get_layout().is_ellipsized() for t in words), cut)
 
     def test_jobs_come_and_go_gently(self):
         self.moving(True)

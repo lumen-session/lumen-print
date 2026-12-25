@@ -336,6 +336,25 @@ class Trouble(Case):
         self.picture("off-at-rest")
 
 
+    def test_an_option_changed_outside_the_window(self):
+        line = self.off("Laser")
+        first = self.choice("PageSize")
+        w = self.window
+        value, text = next(c for c in w.choices.options["PageSize"].choices if c[1] != first)
+        subprocess.run(["lpoptions", "-p", "Laser", "-o", "PageSize=" + value], check=True, capture_output=True)
+        self.assertTrue(until(lambda: self.choice("PageSize") == text, 8000), self.choice("PageSize"))
+        self.assertIs(line, w.header)
+
+    def test_one_known_to_be_off_never_seems_to_print(self):
+        admin("lpadmin", "-p", "Gone", "-v", "ipp://127.0.0.1:%d/ipp/print" % closed_port(), "-m",
+              "drv:///sample.drv/generic.ppd", "-E")
+        line, shown = self.line("Gone"), set()
+        self.assertTrue(until(lambda: line.art.condition == "off", 15000))
+        line.test.clicked()
+        self.job("")
+        self.assertFalse(until(lambda: shown.add(line.art.condition) or shown != {"off"}, 14000), shown)
+
+
 class Server(Case):
     def test_cups_goes_silent_and_comes_back(self):
         line = self.off("Laser")

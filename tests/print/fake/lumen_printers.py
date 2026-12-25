@@ -6,7 +6,8 @@ import collections, os, threading, time
 ES = {"Ready": "Lista", "Printing": "Imprimiendo", "Stopped": "Detenida", "Out of paper": "Sin papel",
       "Off or not answering": "Apagada o no responde", "Waiting": "En espera", "On hold": "En pausa", "Paper": "Papel",
       "Letter": "Carta", "Black and white": "Blanco y negro", "Two sides": "Doble cara", "One side": "Una cara",
-      "Both sides": "Dos caras", "Quality": "Calidad", "High": "Alta", "Paper type": "Tipo de papel",
+      "Both sides": "Dos caras", "Paper jam": "Papel atascado", "Long edge": "Borde largo",
+      "Short edge": "Borde corto", "Quality": "Calidad", "High": "Alta", "Paper type": "Tipo de papel",
       "Plain paper": "Papel normal", "Photo paper, glossy": "Papel fotográfico, brillante",
       "Inkjet paper": "Papel para inyección de tinta", "Executive": "Ejecutivo", "Envelope No. 10": "Sobre n.º 10",
       "Envelope DL": "Sobre DL", "Envelope C5": "Sobre C5", "Envelope Monarch": "Sobre Monarch", "in": "pulg.",
@@ -33,6 +34,14 @@ class Cancelled(PrintError):
 
 class NeedsDriver(PrintError):
     pass
+
+
+class Stop:
+    def __init__(self):
+        self.stopped = False
+
+    def now(self):
+        self.stopped = True
 
 
 server, printer_list, job_list, near, deep, answers, option_list, driver_list = "running", [], [], [], [], {}, [], []
@@ -185,11 +194,15 @@ def set_default(name): return _call("set_default", name)
 def test_page(name): return _call("test_page", name)
 def options(name): return _call("options", name)
 def set_options(name, values): return _call("set_options", name, values)
-def health(p): return _call("health", p)
+def health(p, stop=None): return _call("health", p)
 def hold(id): return _call("hold", id)
 def release(id): return _call("release", id)
 def cancel(id): return _call("cancel", id)
 def retry(id): return _call("retry", id)
+
+
+def brief(value, label):
+    return {"DuplexNoTumble": _("Long edge"), "DuplexTumble": _("Short edge")}.get(value, label)
 
 
 def link(p):
@@ -199,13 +212,15 @@ def link(p):
 def condition(p):
     if p.state == "stopped" or not p.accepting:
         return "fault"
-    return {"media-empty": "paper", "marker-supply-empty": "ink", "cover-open": "cover", "offline": "off"}.get(
+    return {"media-empty": "paper", "marker-supply-empty": "ink", "cover-open": "cover", "offline": "off",
+            "media-jam": "attention"}.get(
         next(iter(p.reasons), None), "printing" if p.state == "printing" else "ready")
 
 
 def state_text(p):
-    if condition(p) in ("paper", "off"):
-        return _({"paper": "Out of paper", "off": "Off or not answering"}[condition(p)])
+    words = {"paper": "Out of paper", "off": "Off or not answering", "attention": "Paper jam"}
+    if condition(p) in words:
+        return _(words[condition(p)])
     return {"idle": _("Ready"), "printing": _("Printing")}.get(p.state, _("Stopped"))
 
 

@@ -20,9 +20,10 @@ EVERY = 4           # seconds between looks at the printers and the queue
 TYPING = 300        # ms without a key before the drivers are searched
 LATE = 10           # seconds without an answer from CUPS before saying so
 HEALTH = 15         # seconds between questions to the printers themselves, that say if they are on
+UNSURE = 10         # seconds a printer known to be off is still said to be, once it is given something to print
 SHOWN = 8000        # ms good news stays; what went wrong stays until closed
 MARGIN = 24
-WIDE = 600          # the window's width; it is as tall as what it shows
+WIDE = 600          # the window's width with letters of a usual size; it is as tall as what it shows
 SLIDE = 200         # ms something takes to come or go; GTK makes it none when animations are off
 CSS = """
 .print, .print viewport, .print scrolledwindow, .print stack { background: %(bg)s; color: %(fg)s; border: none; }
@@ -38,7 +39,7 @@ CSS = """
 .print .row:not(:first-child) .line { border-top: 1px solid %(line)s; }
 .print .empty { padding: 18px; }
 .print .plate { background: %(raised)s; border-radius: 11px; min-width: 42px; min-height: 42px; color: %(soft)s; }
-.print .plate.busy { background: %(tint)s; color: %(mark)s; }
+.print .plate.busy { background: %(busytint)s; color: %(busy)s; }
 
 .print button { background: %(raised)s; color: %(fg)s; border: 1px solid transparent; border-radius: 10px;
   box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 7px 16px; min-height: 21px; transition: background 120ms; }
@@ -155,6 +156,23 @@ def say(w, text):
         w.set_text(text)
     if w.get_ellipsize() != Pango.EllipsizeMode.NONE and w.get_tooltip_text() != (text or None):
         w.set_tooltip_text(text or None)
+
+
+def roomy(width):
+    """A width for letters of a usual size, with as much more as those of this desktop need, if the screen has it."""
+    font = Gtk.Label().get_pango_context().get_font_description()
+    dots = font.get_size() / Pango.SCALE
+    if not font.get_size_is_absolute():
+        dots *= max(Gdk.Screen.get_default().get_resolution(), 96) / 72
+    wanted, area = round(width * max(1, dots * 72 / 96 / 10)), screen_area()
+    return max(width, min(wanted, int(area.width * .92))) if area else wanted
+
+
+def screen_area():
+    """What the main screen has for windows, or None."""
+    display = Gdk.Display.get_default()
+    monitor = display.get_primary_monitor() or display.get_monitor(0)
+    return monitor.get_workarea() if monitor else None
 
 
 def show_if(w, shown):
@@ -486,8 +504,14 @@ class Header(Gtk.Overlay):
         b.get_accessible().set_name(text)
         return b
 
-    def show_thing(self, p, twin):
+    def _take(self, p):
+        """Another printer: a menu that was open was the other's, and nothing in it may be pressed for this one."""
+        if self.menu.get_visible() and (p and p.name) != (self.printer and self.printer.name):
+            self.menu.hide()        # at once, not fading: it could still be pressed
         self.printer = p
+
+    def show_thing(self, p, twin):
+        self._take(p)
         name, condition = printer_name(p), cups.condition(p)
         text = one_line(cups.state_text(p))
         self._show(name, condition, text)
@@ -504,7 +528,7 @@ class Header(Gtk.Overlay):
 
     def show_none(self, text):
         """Without a printer: the drawing and one sentence."""
-        self.printer = None
+        self._take(None)
         self._show(text, "none", "")
         for w in (self.said, self.detail, self.resume, self.corner):
             show_if(w, False)
@@ -563,7 +587,9 @@ class Choices(Gtk.Box):
 
     def __init__(self, window):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.owner, self.of, self.failed = window, None, False
+        self.owner, self.of = window, None
+        self.keeping = {}           # printer -> (option, value) on its way to CUPS, that does not say it yet
+        self.bring = False          # whether what was opened is still to be brought into view
         self.options, self.pills, self.open = {}, {}, None
         self.look = Look(self._show)
         self.row = Gtk.Box(spacing=8, homogeneous=True, height_request=60)
@@ -578,6 +604,7 @@ class Choices(Gtk.Box):
         card.set_margin_top(8)
         self.drawer = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=SLIDE)
         self.drawer.add(card)
+        self.drawer.connect("size-allocate", lambda *_: self.bring and GLib.idle_add(self._into_view))
         for w in (self.row, self.problem, self.drawer):
             self.pack_start(w, False, False, 0)
         show_if(self.problem, False)
@@ -587,17 +614,22 @@ class Choices(Gtk.Box):
         return "options", self.of[0] if self.of else ""
 
     def show_printer(self, p):
-        """p: the big one, or None. Its options are asked for when it changes, and again if they could not be known."""
+        """p: the big one, or None. Its options are asked for again each time: they are also changed elsewhere."""
         of = p and (p.name, p.uri)
-        if of == self.of and not (self.failed and not self.look.busy):
+        if of == self.of:
+            self._ask()
             return
-        if of != self.of:
-            self.of = of
-            self._clear()
-            show_if(self.problem, False)
-            show_if(self.row, True)         # its room, so that the window does not jump when they come
+        self.of = of
+        self._clear()
+        show_if(self.problem, False)
+        show_if(self.row, True)         # its room, so that the window does not jump when they come
         show_if(self, of is not None)
-        if of:
+        self._ask(again=True)
+
+    def _ask(self, again=False):
+        """again: an answer on its way is already old."""
+        of = self.of
+        if of and (again or not self.look.busy):
             self.look.ask(lambda: (of, cups.options(of[0])))
 
     def _clear(self):
@@ -608,9 +640,9 @@ class Choices(Gtk.Box):
         self.pills = {}
 
     def _show(self, answer, error):
-        self.failed = error is not None
         if error is not None:
-            self._clear()
+            if self.options:
+                return          # what is known stays; it is asked again soon
             say(self.problem, explain(error))
             show_if(self.problem, True)
             show_if(self.row, False)
@@ -618,18 +650,25 @@ class Choices(Gtk.Box):
         of, options = answer
         if of != self.of:
             return
-        show_if(self.problem, False)
-        show_if(self.row, True)
+        if not options:
+            say(self.problem, _("This printer has nothing to choose."))
+        show_if(self.problem, not options)
+        show_if(self.row, bool(options))
         if [o.key for o in options] != list(self.options):
             self._clear()
+        key, value = self.keeping.get(of, (None, None))
         for o in options:
-            self.options[o.key] = o
+            if o.key == key:
+                o = o._replace(current=value)
+            before, self.options[o.key] = self.options.get(o.key), o
             if o.key not in self.pills:
                 self._make(o)
             self._write(o.key)
+            if o.key == self.open and o != before:
+                focus = self.owner.get_focus()
+                self._fill(o.key, focus is not None and focus.is_ancestor(self.grid))
         for pill in self.pills.values():        # with many, the room is for the words
             show_if(pill.arrow, len(self.pills) < 5)
-        show_if(self, bool(options))
 
     def _make(self, o):
         pill = self.pills[o.key] = Gtk.Button()
@@ -647,10 +686,11 @@ class Choices(Gtk.Box):
         pill.show_all()
 
     def _write(self, key):
-        """In its pill, what is chosen."""
+        """In its pill, what is chosen; whole when it is pointed at."""
         o = self.options[key]
         text = next((one_line(t) for v, t in o.choices if v == o.current), "")
-        say(self.pills[key].value, text)
+        say(self.pills[key].value, one_line(cups.brief(o.current, text)))
+        self.pills[key].value.set_tooltip_text(text or None)
         self.pills[key].get_accessible().set_name("%s: %s" % (one_line(o.label), text))
 
     @staticmethod
@@ -662,6 +702,23 @@ class Choices(Gtk.Box):
         for other, pill in self.pills.items():
             self._mark(pill, other == key)
         self.open = key
+        self._fill(key, True)
+        self.bring = True
+        self.drawer.set_reveal_child(True)
+        self._ask()                 # it may have been changed elsewhere since
+
+    def _into_view(self):
+        """Moves the page only as far as it takes to see what was opened, with its pill."""
+        if self.open is not None and self.drawer.get_mapped():
+            page, place = self.owner.scroll, self.owner.scroll.get_vadjustment()
+            _x, top = self.row.translate_coordinates(page, 0, 0)
+            _x, low = self.drawer.translate_coordinates(page, 0, self.drawer.get_allocated_height())
+            place.clamp_page(place.get_value() + top, place.get_value() + low)
+            self.bring = self.bring and not self.drawer.get_child_revealed()
+        return False
+
+    def _fill(self, key, focus):
+        """The choices of an option. focus: whether the keyboard goes to the chosen one, which comes into view."""
         o = self.options[key]
         for old in self.grid.get_children():
             old.destroy()
@@ -682,9 +739,9 @@ class Choices(Gtk.Box):
             self.grid.attach(b, i % across, i // across, 1, 1)
             chosen = b if on or chosen is None else chosen
         self.grid.show_all()
-        self.scroll.get_vadjustment().set_value(0)
-        self.drawer.set_reveal_child(True)
-        chosen.grab_focus()         # the keyboard starts at what is chosen, and it comes into view
+        if focus:
+            self.scroll.get_vadjustment().set_value(0)
+            chosen.grab_focus()
 
     def shut(self):
         """Closes the drawer; the keyboard goes back to its pill. Whether there was something to close."""
@@ -704,14 +761,21 @@ class Choices(Gtk.Box):
         if value == before.current or not self.owner.free(self._key(), False):
             return
 
+        def kept(_answer=None):
+            del self.keeping[of]
+            if self.of == of:
+                self._ask(again=True)
+
         def failed(text):
+            kept()
             if self.of == of and key in self.options:
-                self.options[key] = before
+                self.options[key] = self.options[key]._replace(current=before.current)
                 self._write(key)
             self.owner.fail(text)
+        self.keeping[of] = key, value
         self.options[key] = before._replace(current=value)      # at once; it goes back if it could not be kept
         self._write(key)
-        self.owner.act(self._key(), lambda: cups.set_options(of[0], {key: value}), None, failed)
+        self.owner.act(self._key(), lambda: cups.set_options(of[0], {key: value}), kept, failed)
 
 
 class FoundLine(Gtk.Box):
@@ -751,14 +815,28 @@ class FoundLine(Gtk.Box):
             DriverSheet(self.owner, self.found)
 
 
+class Narrow(Gtk.Box):
+    """Asks for no more room than it needs at least, so a long text in it does not widen the window; what it gets goes
+    to its children as they want it."""
+
+    def do_get_preferred_width(self):
+        least, _wanted = Gtk.Box.do_get_preferred_width(self)
+        return least, least
+
+
 class JobLine(Gtk.Box):
     def __init__(self, window, ident):
         super().__init__(spacing=14)
         key = ("job", ident)
-        self.title, self.detail = label(css="name"), label(css="hint")
+        self.title, self.detail, self.rest = label(css="name"), label(css="hint"), label(css="hint")
+        self.detail.set_max_width_chars(-1)
+        self.rest.set_ellipsize(Pango.EllipsizeMode.NONE)       # a printer's long name leaves it its room
+        line = Narrow()
+        line.pack_start(self.detail, False, True, 0)
+        line.pack_start(self.rest, False, False, 0)
         self.plate, self.bar = plate("document"), art.Bar(colours())
         self.bar.set_margin_top(6)
-        words = box(self.title, self.detail, self.bar, vertical=True, spacing=3)
+        words = box(self.title, line, self.bar, vertical=True, spacing=3)
         words.set_valign(Gtk.Align.CENTER)
         self.pack_start(self.plate, False, False, 0)
         self.pack_start(words, True, True, 0)
@@ -784,8 +862,9 @@ class JobLine(Gtk.Box):
         waits = job.state == "printing" and p is not None and cups.condition(p) not in ("ready", "printing")
         running = job.state == "printing" and not waits
         text = one_line(cups.state_text(p) if waits else cups.job_text(job))
-        say(self.detail, " · ".join(t for t in (text, printer, GLib.format_size(job.size) if job.size else "",
-                                                when(job.created)) if t))
+        say(self.detail, " · ".join(t for t in (text, printer) if t))
+        say(self.rest, "".join(" · " + t for t in (GLib.format_size(job.size) if job.size else "", when(job.created))
+                               if t))
         show_if(self.bar, running)
         classes(self.plate, busy=running)
         show_if(self.buttons["hold"], job.state == "pending")
@@ -800,6 +879,7 @@ class Sheet(Gtk.Dialog):
     password's dialog or an error loses nothing of what was chosen."""
 
     def __init__(self, window, title, width=460, height=-1):
+        width = roomy(width)
         super().__init__(title=title, transient_for=window, modal=True, destroy_with_parent=True)
         self.owner, self.gone = window, False
         self.get_style_context().add_class("print")
@@ -1025,6 +1105,8 @@ class Printers(Gtk.Window):
         self.server, self.printers = None, None
         self.near, self.deep = [], []
         self.raw, self.health, self.asked = [], {}, 0   # as CUPS says, and what each one that rests said of itself, and when
+        self.began = {}             # address -> when one that was off was first seen with something to print
+        self.stop = cups.Stop()     # for what the printers are being asked when the window goes
         self.chosen = None          # the name of the big printer, if it is not the default
         self.adding = False         # whether it shows how to add one
         self.trouble = None         # what looking at the printers failed with, already said
@@ -1036,7 +1118,7 @@ class Printers(Gtk.Window):
         self.nearby = Look(self._found)
         self.doctor = Look(self._heard)
 
-        self.stack = Gtk.Stack(vhomogeneous=False, width_request=WIDE)
+        self.stack = Gtk.Stack(vhomogeneous=False, width_request=roomy(WIDE))
         waiting = box(Gtk.Spinner(active=True, width_request=28, height_request=28),
                       label(_("Looking at the printers…"), "hint", middle=True), vertical=True, spacing=14)
         waiting.set_size_request(-1, 420)
@@ -1097,15 +1179,16 @@ class Printers(Gtk.Window):
         self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True,
                                          max_content_height=self._room())
         self.scroll.add(page)
+        # what does not fit is scrolled, never squeezed: the drawer of the options can be
+        self.scroll.get_child().set_vscroll_policy(Gtk.ScrollablePolicy.NATURAL)
         page.set_focus_vadjustment(self.scroll.get_vadjustment())      # Tab brings what it reaches into view
         return self.scroll
 
     @staticmethod
     def _room():
         """How tall it may be: what the screen has, less its title and a panel."""
-        display = Gdk.Display.get_default()
-        monitor = display.get_primary_monitor() or display.get_monitor(0)
-        return max(360, int(monitor.get_workarea().height * .85)) if monitor else 700
+        area = screen_area()
+        return max(360, int(area.height * .85)) if area else 700
 
     def _adding_bar(self):
         self.back = named(Gtk.Button(), _("Back"))
@@ -1131,7 +1214,7 @@ class Printers(Gtk.Window):
                    self.nothing_found, vertical=True, spacing=8)
 
         def way(button, icon, text, hint, *after):
-            words = box(label(text, "name"), label(hint, "hint"), vertical=True, spacing=3)
+            words = box(label(text, "name"), label(hint, "hint", wrap=True), vertical=True, spacing=3)
             words.set_valign(Gtk.Align.CENTER)
             button.add(wide(words, *after, art.Icon("forward"), spacing=14))
             button.get_child().pack_start(plate(icon), False, False, 0)
@@ -1363,7 +1446,9 @@ class Printers(Gtk.Window):
         self.show_page("main")
         self.raw = printers
         # one that has printed meanwhile is not as it was
-        self.health = {p.uri: self.health[p.uri] for p in printers if p.state == "idle" and p.uri in self.health}
+        self.health = {p.uri: self.health[p.uri] for p in printers if p.uri in self.health
+                       and (p.state == "idle" or self._still_off(p))}
+        self.began = {uri: at for uri, at in self.began.items() if uri in self.health}
         self.show_printers()
         which = {p.name: self.which(p) if len(printers) > 1 else "" for p in self.printers}
         by_name = {p.name: p for p in self.printers}
@@ -1373,10 +1458,17 @@ class Printers(Gtk.Window):
         self.sync()
         self._ask_health()
 
+    def _still_off(self, p):
+        """Whether one that prints is off as far as is known: it was, and CUPS, that finds out when it tries, has not
+        reached it nor given up yet."""
+        if p.state != "printing" or "offline" not in (self.health.get(p.uri) or ()):
+            return False
+        began = self.began.setdefault(p.uri, time.monotonic())
+        return "connecting-to-device" in p.reasons or not p.reasons and time.monotonic() - began < UNSURE
+
     def show_printers(self):
         """The big one: what was pressed, or else the default; and the others."""
-        self.printers = [p._replace(reasons=p.reasons + (self.health.get(p.uri) or [])) if p.state == "idle" else p
-                         for p in self.raw]
+        self.printers = [p._replace(reasons=(self.health.get(p.uri) or []) + p.reasons) for p in self.raw]
         twins = repeated(printer_name(p) for p in self.printers)
         by_name = {p.name: p for p in self.printers}
         big = by_name.get(self.chosen) or next((p for p in self.printers if p.default), None) or next(
@@ -1399,13 +1491,12 @@ class Printers(Gtk.Window):
             self.asked = time.monotonic()
             self.doctor.ask(lambda: self._health(resting))
 
-    @staticmethod
-    def _health(printers):
+    def _health(self, printers):
         """In a thread, and one more for each: {address: what it says}."""
         said = {p.uri: None for p in printers}
 
         def ask(p):
-            said[p.uri] = cups.health(p)
+            said[p.uri] = cups.health(p, self.stop)
         threads = [threading.Thread(target=ask, args=(p,), daemon=True) for p in printers]
         for t in threads:
             t.start()
@@ -1417,7 +1508,7 @@ class Printers(Gtk.Window):
         if error is not None:
             explain(error)
             return
-        self.health = {p.uri: said[p.uri] for p in self.raw if p.state == "idle" and p.uri in said}
+        self.health.update({p.uri: said[p.uri] for p in self.raw if p.state == "idle" and p.uri in said})
         self.show_printers()
 
     def show_page(self, name):
@@ -1508,6 +1599,7 @@ class Printers(Gtk.Window):
 
     def _destroyed(self, *_args):
         self.closing = True
+        self.stop.now()
         self.state.close()
         for look in (self.nearby, self.doctor, self.choices.look):
             look.close()
