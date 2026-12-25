@@ -592,7 +592,7 @@ class Words(unittest.TestCase):
 
     def test_jobs(self):
         for state, reasons, text in (("pending", [], "Waiting"), ("held", ["job-hold-until-specified"], "On hold"),
-                                     ("printing", ["job-printing"], "Printing"), ("stopped", [], "Stopped"),
+                                     ("printing", ["job-printing"], "Printing"), ("stopped", [], "It stopped"),
                                      ("stopped", ["resources-are-not-ready"], "It failed. It will be tried again"),
                                      ("held", ["cups-held-for-authentication"], "Waiting for a password")):
             self.assertEqual(lp.job_text(WAITING._replace(state=state, reasons=reasons)), text)

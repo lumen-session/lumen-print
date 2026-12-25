@@ -830,7 +830,7 @@ def job_text(job):
     if "cups-held-for-authentication" in job.reasons:
         return _("Waiting for a password")
     if job.state == "stopped":
-        return _("It failed. It will be tried again") if "resources-are-not-ready" in job.reasons else _("Stopped")
+        return _("It failed. It will be tried again") if "resources-are-not-ready" in job.reasons else _("It stopped")
     return {"pending": _("Waiting"), "held": _("On hold"), "printing": _("Printing")}[job.state]
 
 

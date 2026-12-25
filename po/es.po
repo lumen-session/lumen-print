@@ -203,3 +203,300 @@ msgstr "«%s» está lista para usarse."
 #, python-format
 msgid "“%s” was removed."
 msgstr "Se quitó «%s»."
+
+msgid "There is no such printer."
+msgstr "No existe esa impresora."
+
+msgid "That is not the address of a printer."
+msgstr "Esa no es la dirección de una impresora."
+
+#, python-format
+msgid "The program %s is missing."
+msgstr "Falta el programa %s."
+
+msgid "Lumen cannot ask for the administrator's password: the program pkexec is missing. Install the package pkexec (polkit in some systems)."
+msgstr "Lumen no puede pedir la contraseña de administrador: falta el programa pkexec. Instala el paquete pkexec (polkit en algunos sistemas)."
+
+msgid "Nothing was changed."
+msgstr "No se cambió nada."
+
+msgid "No program of this session can ask for the administrator's password."
+msgstr "Ningún programa de esta sesión puede pedir la contraseña de administrador."
+
+msgid "You are not allowed to do that: it needs an administrator's password."
+msgstr "No tienes permiso para hacer eso: hace falta la contraseña de un administrador."
+
+#, python-format
+msgid "It did not work: %s"
+msgstr "No funcionó: %s"
+
+msgid "It did not work."
+msgstr "No funcionó."
+
+msgid "Printing is not installed."
+msgstr "El sistema de impresión no está instalado."
+
+msgid "The printing service is not running."
+msgstr "El servicio de impresión no está funcionando."
+
+msgid "It is not there any more."
+msgstr "Ya no está."
+
+msgid "That cannot be done now: it may have finished already."
+msgstr "Eso no se puede hacer ahora: puede que ya haya terminado."
+
+msgid "You are not allowed to do that."
+msgstr "No tienes permiso para hacer eso."
+
+msgid "The printer does not accept jobs."
+msgstr "La impresora no acepta trabajos."
+
+#, python-format
+msgid "CUPS says: %s"
+msgstr "CUPS dice: %s"
+
+msgid "Lumen does not know how to install programs in this system. Install the package cups."
+msgstr "Lumen no sabe instalar programas en este sistema. Instala el paquete cups."
+
+msgid "The printing service did not start."
+msgstr "El servicio de impresión no se inició."
+
+msgid "Paper jam"
+msgstr "Papel atascado"
+
+msgid "Out of paper"
+msgstr "Sin papel"
+
+msgid "It needs other paper"
+msgstr "Necesita otro papel"
+
+msgid "The cover is open"
+msgstr "La tapa está abierta"
+
+msgid "A door is open"
+msgstr "Hay una puerta abierta"
+
+msgid "The paper tray is missing"
+msgstr "Falta la bandeja de papel"
+
+msgid "The output tray is missing"
+msgstr "Falta la bandeja de salida"
+
+msgid "The output tray is full"
+msgstr "La bandeja de salida está llena"
+
+msgid "Out of toner"
+msgstr "Sin tóner"
+
+msgid "Out of ink or toner"
+msgstr "Sin tinta o tóner"
+
+msgid "The waste ink box is full"
+msgstr "El depósito de tinta residual está lleno"
+
+msgid "Off or not answering"
+msgstr "Apagada o no responde"
+
+msgid "Connecting to the printer"
+msgstr "Conectando con la impresora"
+
+msgid "A part of its driver is missing"
+msgstr "Falta una parte de su controlador"
+
+msgid "CUPS does not trust its driver"
+msgstr "CUPS no confía en su controlador"
+
+msgid "Its memory is full"
+msgstr "Su memoria está llena"
+
+msgid "Little paper left"
+msgstr "Queda poco papel"
+
+msgid "Little toner left"
+msgstr "Queda poco tóner"
+
+msgid "Little ink or toner left"
+msgstr "Queda poca tinta o tóner"
+
+msgid "The waste ink box is almost full"
+msgstr "El depósito de tinta residual está casi lleno"
+
+msgid "The output tray is almost full"
+msgstr "La bandeja de salida está casi llena"
+
+msgid "Stopped"
+msgstr "Detenida"
+
+msgid "It stopped"
+msgstr "Se detuvo"
+
+msgid "It does not accept jobs"
+msgstr "No acepta trabajos"
+
+msgid "Printing"
+msgstr "Imprimiendo"
+
+msgid "Ready"
+msgstr "Lista"
+
+msgid "The network could not be searched for printers. Is Avahi running?"
+msgstr "No se pudieron buscar impresoras en la red. ¿Está funcionando Avahi?"
+
+msgid "Printer"
+msgstr "Impresora"
+
+#, python-format
+msgid "There is no %s on the network."
+msgstr "No hay ningún %s en la red."
+
+msgid "That is not an address. Write a name or a number, like 192.168.1.50."
+msgstr "Eso no es una dirección. Escribe un nombre o un número, como 192.168.1.50."
+
+msgid "The printer does not answer. Is it on?"
+msgstr "La impresora no responde. ¿Está encendida?"
+
+msgid "This printer needs a driver: choose its maker and model."
+msgstr "Esta impresora necesita un controlador: elige su marca y modelo."
+
+msgid "There is no such driver."
+msgstr "No existe ese controlador."
+
+#, python-format
+msgid "It could not be saved: %s"
+msgstr "No se pudo guardar: %s"
+
+msgid "CUPS has no test page here."
+msgstr "CUPS no tiene aquí una página de prueba."
+
+msgid "Paper"
+msgstr "Papel"
+
+msgid "Color"
+msgstr "Color"
+
+msgid "Two sides"
+msgstr "Doble cara"
+
+msgid "Quality"
+msgstr "Calidad"
+
+msgid "Paper type"
+msgstr "Tipo de papel"
+
+msgid "Black and white"
+msgstr "Blanco y negro"
+
+msgid "One side"
+msgstr "Una cara"
+
+msgid "Both sides, turned on the long edge"
+msgstr "Dos caras, girando por el borde largo"
+
+msgid "Both sides, turned on the short edge"
+msgstr "Dos caras, girando por el borde corto"
+
+msgid "Draft"
+msgstr "Borrador"
+
+msgid "Normal"
+msgstr "Normal"
+
+msgid "High"
+msgstr "Alta"
+
+msgid "Letter"
+msgstr "Carta"
+
+msgid "Legal"
+msgstr "Legal"
+
+msgid "Executive"
+msgstr "Ejecutivo"
+
+msgid "Tabloid"
+msgstr "Tabloide"
+
+msgid "Envelope No. 10"
+msgstr "Sobre n.º 10"
+
+msgid "Envelope DL"
+msgstr "Sobre DL"
+
+msgid "Envelope C5"
+msgstr "Sobre C5"
+
+msgid "Envelope C6"
+msgstr "Sobre C6"
+
+msgid "Envelope Monarch"
+msgstr "Sobre Monarch"
+
+msgid "Automatic"
+msgstr "Automático"
+
+msgid "Plain paper"
+msgstr "Papel normal"
+
+msgid "Inkjet paper"
+msgstr "Papel para inyección de tinta"
+
+msgid "Letterhead"
+msgstr "Papel con membrete"
+
+msgid "Card"
+msgstr "Cartulina"
+
+msgid "Envelope"
+msgstr "Sobre"
+
+msgid "Labels"
+msgstr "Etiquetas"
+
+msgid "Transparency"
+msgstr "Transparencia"
+
+msgid "Photo paper"
+msgstr "Papel fotográfico"
+
+msgid "Photo paper, glossy"
+msgstr "Papel fotográfico, brillante"
+
+msgid "Photo paper, matte"
+msgstr "Papel fotográfico, mate"
+
+msgid "Photo paper, very glossy"
+msgstr "Papel fotográfico, muy brillante"
+
+msgid "Photo paper, satin"
+msgstr "Papel fotográfico, satinado"
+
+msgid "Photo paper, semi-gloss"
+msgstr "Papel fotográfico, semibrillante"
+
+msgid "Other"
+msgstr "Otro"
+
+#, python-format
+msgid "%s, no margins"
+msgstr "%s, sin márgenes"
+
+msgid "in"
+msgstr "pulg."
+
+msgid "The printer does not offer that."
+msgstr "La impresora no ofrece eso."
+
+msgid "Waiting: the printer is stopped"
+msgstr "En espera: la impresora está detenida"
+
+msgid "Waiting for a password"
+msgstr "Esperando una contraseña"
+
+msgid "It failed. It will be tried again"
+msgstr "Falló. Se volverá a intentar"
+
+msgid "Waiting"
+msgstr "En espera"
+
+msgid "On hold"
+msgstr "En pausa"
