@@ -5,6 +5,7 @@
 #
 # The command gets
 #   CUPS_SERVER         the socket of a private, unprivileged cupsd
+#   CUPS_SERVERROOT     its settings
 #   HOME                an empty one
 #   PATH                with a stand-in pkexec first: it asks nothing, and is how the server knows an administrator;
 #                       starting the service through it starts the private one
@@ -128,8 +129,9 @@ exit \$status
 EOF
 chmod 755 "$WORK/server" "$WORK/bin/pkexec"
 
-unset LPDEST PRINTER CUPS_USER CUPS_SERVERROOT DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
-export CUPS_SERVER=$WORK/cups.sock HOME=$WORK/home LUMEN_TEST_DIR=$WORK PATH=$WORK/bin:$PATH
+unset LPDEST PRINTER CUPS_USER DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+# its own folder of settings too: the system's says which printer is the default there
+export CUPS_SERVERROOT=$WORK/etc CUPS_SERVER=$WORK/cups.sock HOME=$WORK/home LUMEN_TEST_DIR=$WORK PATH=$WORK/bin:$PATH
 export XDG_CONFIG_HOME=$HOME/.config
 "$WORK/server" start || exit 1
 for i in 1 2 3 4 5; do
