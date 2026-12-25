@@ -4,44 +4,15 @@ import os, sys, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "fake"))
 os.environ.pop("FAKE_PRINT", None)
-import run
-import lumen_printers as fake
+import lumen_printers as fake          # the program then finds this one already loaded
+from helpers import button, inside, load, run_for, seen, until
 
-program = run.load(sys.argv.pop(1))
+program = load(sys.argv.pop(1))
 GLib, Gtk = program.GLib, program.Gtk
 _ = program._
 Found, Job, Option = fake.Found, fake.Job, fake.Option
 NEAR = Found("EPSON ET-2850", "ipp://epson.local/ipp/print", "network", "EPSON ET-2850", True)
 OLD = Found("Samsung ML-1660", "usb://Samsung/ML-1660", "usb", "Samsung ML-1660", False)
-
-
-def until(true, ms=5000):
-    """Lets the window live until something is so, and says whether it came to be."""
-    loop, end = GLib.MainLoop(), GLib.get_monotonic_time() + ms * 1000
-    GLib.timeout_add(10, lambda: not (true() or GLib.get_monotonic_time() > end) or loop.quit())
-    loop.run()
-    return bool(true())
-
-
-def run_for(ms):
-    until(lambda: False, ms)
-
-
-def inside(widget, kind):
-    found = [widget] if isinstance(widget, kind) else []
-    if isinstance(widget, Gtk.Container):
-        for child in widget.get_children():
-            found += inside(child, kind)
-    return found
-
-
-def seen(widget):
-    """What can be read in it."""
-    return [w.get_text() for w in inside(widget, Gtk.Label) if w.get_mapped()]
-
-
-def button(widget, text):
-    return next(b for b in inside(widget, Gtk.Button) if b.get_mapped() and b.get_label() == text)
 
 
 class Case(unittest.TestCase):

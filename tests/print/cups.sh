@@ -6,7 +6,8 @@
 # The command gets
 #   CUPS_SERVER         the socket of a private, unprivileged cupsd
 #   HOME                an empty one
-#   PATH                with a stand-in pkexec first: it asks nothing, and is how the server knows an administrator
+#   PATH                with a stand-in pkexec first: it asks nothing, and is how the server knows an administrator;
+#                       starting the service through it starts the private one
 #   LUMEN_TEST_DIR      a directory that is removed at the end, with
 #     pkexec.log          what pkexec was asked to run, a line each
 #     pkexec.mode         write "closed" or "denied" in it, for the password dialog's other ends
@@ -114,6 +115,11 @@ while [ "\${1#--}" != "\$1" ]; do shift; done
 case \$(cat "$WORK/pkexec.mode" 2>/dev/null) in
 closed) echo "Error executing command as another user: Request dismissed" >&2; exit 126 ;;
 denied) echo "Error executing command as another user: Not authorized" >&2; exit 127 ;;
+esac
+case \${1##*/} in
+systemctl) exec "$WORK/server" start ;;         # never the system's own service
+lp*|cups*) ;;
+*) echo "the stand-in pkexec does not run \$1" >&2; exit 1 ;;
 esac
 admin() { env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$WORK/home/root" LC_ALL="\${LC_ALL:-C}" CUPS_USER=lumen-test-admin "\$@"; }
 admin "\$@"; status=\$?

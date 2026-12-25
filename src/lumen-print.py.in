@@ -951,14 +951,19 @@ class Printers(Gtk.Window):
             Gtk.main_quit()
 
 
+def dress():
+    """Lumen's look, for every window of the program."""
+    css = Gtk.CssProvider()
+    css.load_from_data((CSS % theme()).encode())
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
 def main():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(__doc__.split("\n", 1)[0])
         return 0
     GLib.set_prgname("lumen-print")
-    css = Gtk.CssProvider()
-    css.load_from_data((CSS % theme()).encode())
-    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    dress()
     Printers()
     Gtk.main()
     return 0

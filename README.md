@@ -28,3 +28,7 @@ At run time and in its tests it uses: [lumen-common](https://github.com/lumen-se
 
 The tests never touch the system's CUPS nor a real printer: `tests/print/cups.sh COMMAND` runs a command with a private
 CUPS, a printer that is a program, and a stand-in for `pkexec`. It does not run as root.
+
+`tests/print/window_test.py` tries the window on a fake `lumen_printers` (`tests/print/fake`), and
+`tests/print/journey_test.py` on the real one, from adding a printer to removing it; with `LUMEN_TEST_PICTURES=DIR` it
+leaves there a picture of each step.
