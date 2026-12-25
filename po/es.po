@@ -1,0 +1,205 @@
+# Spanish messages for lumen-print.
+# This file is distributed under the same license as the lumen-print package.
+msgid ""
+msgstr ""
+"Project-Id-Version: lumen-print\n"
+"PO-Revision-Date: 2026-12-25 12:00-0300\n"
+"Last-Translator: madKoding <madkoding@gmail.com>\n"
+"Language-Team: español\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, python-format
+msgid "A test page was sent to “%s”."
+msgstr "Se envió una página de prueba a «%s»."
+
+msgid "Add"
+msgstr "Añadir"
+
+msgid "Add by address"
+msgstr "Añadir por dirección"
+
+msgid "Address"
+msgstr "Dirección"
+
+msgid "Also finds older printers. It asks for your password."
+msgstr "Encuentra también impresoras más antiguas. Pide tu contraseña."
+
+msgid "Asking at that address…"
+msgstr "Preguntando en esa dirección…"
+
+msgid "Asking the printer…"
+msgstr "Preguntando a la impresora…"
+
+msgid "By USB"
+msgstr "Por USB"
+
+msgid "CUPS, the program that talks to printers, is not running."
+msgstr "CUPS, el programa que habla con las impresoras, no está en marcha."
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Choose the driver"
+msgstr "Elegir el controlador"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "Default"
+msgstr "Predeterminada"
+
+msgid "Drivers"
+msgstr "Controladores"
+
+#, python-format
+msgid "Drivers found: %d"
+msgstr "Controladores encontrados: %d"
+
+msgid "For example, 192.168.1.50"
+msgstr "Por ejemplo, 192.168.1.50"
+
+msgid "Found nearby"
+msgstr "Encontradas cerca"
+
+msgid "Hold"
+msgstr "Pausar"
+
+msgid "Install it"
+msgstr "Instalarlo"
+
+msgid "Looking at the printers…"
+msgstr "Mirando las impresoras…"
+
+msgid "Looking for printers…"
+msgstr "Buscando impresoras…"
+
+msgid "Make default"
+msgstr "Hacer predeterminada"
+
+msgid "Maker and model"
+msgstr "Marca y modelo"
+
+msgid "No driver matches. Try only the maker's name."
+msgstr "Ningún controlador coincide. Prueba solo con la marca."
+
+msgid "No other printer was found. Check that it is on and on the same network as this computer, and search again."
+msgstr "No se encontró ninguna otra impresora. Comprueba que esté encendida y en la misma red que este equipo, y busca de nuevo."
+
+#, python-format
+msgid "No printer answers at “%s”. Check the address and that the printer is on."
+msgstr "Ninguna impresora responde en «%s». Comprueba la dirección y que la impresora esté encendida."
+
+msgid "No printer is set up yet. Add one of those found nearby, below."
+msgstr "Todavía no hay ninguna impresora configurada. Añade una de las encontradas cerca, aquí abajo."
+
+msgid "Not listed?"
+msgstr "¿No aparece?"
+
+msgid "Nothing is waiting to be printed. What you print from any program shows here."
+msgstr "No hay nada esperando a imprimirse. Lo que imprimas desde cualquier programa aparecerá aquí."
+
+msgid "On the network"
+msgstr "En la red"
+
+msgid "Options"
+msgstr "Opciones"
+
+#, python-format
+msgid "Options of “%s”"
+msgstr "Opciones de «%s»"
+
+msgid "Printers"
+msgstr "Impresoras"
+
+msgid "Printing is not installed"
+msgstr "La impresión no está instalada"
+
+msgid "Printing is stopped"
+msgstr "La impresión está detenida"
+
+msgid "Queue"
+msgstr "En cola"
+
+msgid "Remove"
+msgstr "Quitar"
+
+msgid "Remove the printer"
+msgstr "Quitar la impresora"
+
+#, python-format
+msgid "Remove “%s”?"
+msgstr "¿Quitar «%s»?"
+
+msgid "Resume"
+msgstr "Reanudar"
+
+msgid "Retry"
+msgstr "Reintentar"
+
+msgid "Save"
+msgstr "Guardar"
+
+msgid "Search"
+msgstr "Buscar"
+
+msgid "Search again"
+msgstr "Buscar de nuevo"
+
+msgid "Search deeper"
+msgstr "Buscar a fondo"
+
+msgid "Searching…"
+msgstr "Buscando…"
+
+msgid "Set up"
+msgstr "Configuradas"
+
+#, python-format
+msgid "Something went wrong: %s"
+msgstr "Algo salió mal: %s"
+
+msgid "Start it"
+msgstr "Iniciarlo"
+
+msgid "Test page"
+msgstr "Página de prueba"
+
+msgid "The deeper search found no other printer."
+msgstr "La búsqueda a fondo no encontró ninguna otra impresora."
+
+msgid "This computer needs CUPS, the program that talks to printers."
+msgstr "Este equipo necesita CUPS, el programa que habla con las impresoras."
+
+msgid "This printer has nothing to choose."
+msgstr "Esta impresora no tiene nada que elegir."
+
+msgid "Type the printer's address. It is in the network menu of its own screen, or in the page it prints about itself."
+msgstr "Escribe la dirección de la impresora. Está en el menú de red de su propia pantalla, o en la página que imprime sobre sí misma."
+
+msgid "Untitled"
+msgstr "Sin título"
+
+msgid "What it still had to print is cancelled. You can add it again later."
+msgstr "Se cancela lo que le quedaba por imprimir. Puedes volver a añadirla más tarde."
+
+msgid "Your password will be asked for."
+msgstr "Se te pedirá la contraseña."
+
+msgid "needs a driver"
+msgstr "necesita un controlador"
+
+#, python-format
+msgid "“%s” is an older printer and needs a driver. Look for its maker and model; if it is not there, one of a similar model often works."
+msgstr "«%s» es una impresora más antigua y necesita un controlador. Busca su marca y modelo; si no está, suele servir el de un modelo parecido."
+
+#, python-format
+msgid "“%s” is ready to use."
+msgstr "«%s» está lista para usarse."
+
+#, python-format
+msgid "“%s” was removed."
+msgstr "Se quitó «%s»."

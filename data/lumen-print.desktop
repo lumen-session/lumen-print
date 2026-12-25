@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Printers
+Name[es]=Impresoras
+Comment=Add printers, set them up and see what is printing
+Comment[es]=Añade impresoras, configúralas y mira lo que se imprime
+Exec=lumen-print
+Icon=printer
+Terminal=false
+StartupWMClass=lumen-print
+Categories=Settings;HardwareSettings;Printing;GTK;
+Keywords=printer;print;queue;paper;cups;
+Keywords[es]=impresora;imprimir;cola;papel;cups;

@@ -1,0 +1,3 @@
+# List of source files containing translatable strings.
+src/lumen-print.py.in
+src/lumen_printers.py.in
