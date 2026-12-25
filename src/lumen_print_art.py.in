@@ -14,6 +14,7 @@ CYCLE = 3.6             # seconds a sheet takes to come out, and to go
 SWEEP = 1.7             # and the bar's light to cross it
 FRAME = 30000           # microseconds between two drawings of what moves
 NEEDS = ("paper", "ink", "cover")
+APART = 40              # how far two colours that say different things are, at least: see apart()
 
 
 # ---- Colours: (red, green, blue), from 0 to 1
@@ -48,6 +49,19 @@ def readable(colour, on, least=4.5):
     return next(c for c in (mix(end, colour, step / 20) for step in range(21)) if contrast(c, on) >= least or c == end)
 
 
+def _lab(colour):
+    r, g, b = (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4 for c in colour)
+    x, y, z = ((t ** (1 / 3) if t > .008856 else 7.787 * t + 16 / 116) for t in (
+        (.4124 * r + .3576 * g + .1805 * b) / .9505, .2126 * r + .7152 * g + .0722 * b,
+        (.0193 * r + .1192 * g + .9505 * b) / 1.089))
+    return 116 * y - 16, 500 * (x - y), 200 * (y - z)
+
+
+def apart(a, b):
+    """How different two colours look (CIE76): under 20 they are taken for each other at a glance."""
+    return math.dist(_lab(a), _lab(b))
+
+
 def palette(theme):
     """The colours of the window, from those of Lumen's theme and three of its own that read on it."""
     bg, fg, accent, on = (rgb(theme[k]) for k in ("bg", "fg", "accent", "on"))
@@ -56,11 +70,16 @@ def palette(theme):
     p = {"bg": bg, "fg": fg, "accent": accent, "on": on, "dark": dark, "card": card,
          "raised": mix(fg, bg, .11 if dark else .09), "line": mix(fg, bg, .13), "soft": mix(fg, bg, .72),
          "tint": mix(accent, bg, .16)}
-    p["soft"] = readable(p["soft"], p["raised"])
+    p["soft"] = readable(readable(p["soft"], p["raised"]), p["tint"])
     # shapes, not words: 3 to 1 is enough for them, and keeps their colour
     for name, colour in (("green", "#79d08c" if dark else "#37a058"), ("amber", "#f2b34c" if dark else "#cf8412"),
                          ("red", "#f7768e" if dark else "#d23b48"), ("mark", css(accent))):
         p[name] = readable(rgb(colour), p["raised"], 3)
+    # what prints has the theme's accent, or a blue where that would pass for ready, for a need or for a fault
+    p["busy"] = p["mark"]
+    if min(apart(p["mark"], p[name]) for name in ("green", "amber", "red")) < APART:
+        p["busy"] = readable(rgb("#6fb1ff" if dark else "#2b6cc4"), p["raised"], 3)
+    p["busytint"] = mix(p["busy"], bg, .16)
     return p
 
 
@@ -69,7 +88,7 @@ def colour_of(condition, colours):
     return colours[_COLOUR.get(condition, "amber")]
 
 
-_COLOUR = {"ready": "green", "printing": "mark", "fault": "red", "off": "soft", "none": "soft"}
+_COLOUR = {"ready": "green", "printing": "busy", "fault": "red", "off": "soft", "none": "soft"}
 
 
 # ---- Shapes
@@ -441,7 +460,7 @@ def draw_printer(cr, width, height, colours, condition, phase=None):
     cr.pop_group_to_source()
     cr.paint_with_alpha({"off": .42, "none": .8}.get(condition, 1))
 
-    if condition in NEEDS or condition == "fault":
+    if condition in NEEDS + ("attention", "fault"):
         cr.arc(247, 60, 23.5, 0, 2 * math.pi)
         cr.set_source_rgb(*bg)
         cr.fill()
@@ -576,7 +595,7 @@ class Bar(Drawing):
         cr.set_source_rgb(*self.colours["line"])
         cr.fill_preserve()
         cr.clip()
-        colour, phase = self.colours["mark"], self.phase(SWEEP)
+        colour, phase = self.colours["busy"], self.phase(SWEEP)
         if phase is None:
             cr.set_source_rgba(*colour, .8)
             cr.paint()

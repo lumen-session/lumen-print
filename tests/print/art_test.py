@@ -9,7 +9,7 @@ THEMES = {      # Lumen's own: background, text, accent, text on it
     "Mocha": ("#1e1e2e", "#cdd6f4", "#cba6f7", "#181825"), "Nord": ("#2e3440", "#e5e9f0", "#88c0d0", "#20262f"),
     "Paper": ("#f5f3ee", "#2b2d31", "#c8502a", "#ffffff"), "Tokyo": ("#1a1b26", "#c0caf5", "#7aa2f7", "#12131c")}
 WORDS = ("menu.items.bg.color", "menu.items.text.color", "menu.items.active.bg.color", "menu.items.active.text.color")
-CONDITIONS = ("none", "ready", "printing", "paper", "ink", "cover", "off", "fault")
+CONDITIONS = ("none", "ready", "printing", "paper", "ink", "cover", "attention", "off", "fault")
 
 
 def installed():
@@ -44,10 +44,23 @@ class Colours(unittest.TestCase):
             with self.subTest(name):
                 for on in ("bg", "card", "raised", "tint"):
                     self.assertGreaterEqual(art.contrast(p["fg"], p[on]), 4.5, on)
-                for on in ("bg", "card", "raised"):
+                for on in ("bg", "card", "raised", "tint"):
                     self.assertGreaterEqual(art.contrast(p["soft"], p[on]), 4.5, on)
-                    for state in ("green", "amber", "red", "mark"):
+                for on in ("bg", "card", "raised"):
+                    for state in ("green", "amber", "red", "mark", "busy"):
                         self.assertGreaterEqual(art.contrast(p[state], p[on]), 2.9, (state, on))
+
+    def test_no_state_is_taken_for_another(self):
+        self.assertAlmostEqual(art.apart((1, 1, 1), (0, 0, 0)), 100, delta=.5)
+        for name, colours in {**dict(installed()), **THEMES}.items():
+            p = palette(colours)
+            printing = art.colour_of("printing", p)
+            for other in ("ready", "paper", "fault"):
+                with self.subTest(name, other=other):
+                    self.assertGreaterEqual(art.apart(printing, art.colour_of(other, p)), art.APART)
+        for name in ("Mocha", "Nord", "Tokyo"):     # where the theme's own can be told, it is that
+            p = palette(THEMES[name])
+            self.assertEqual(p["busy"], p["mark"])
 
     def test_only_as_far_as_needed(self):
         self.assertEqual(art.readable((1, 1, 1), (0, 0, 0)), (1, 1, 1))
@@ -55,7 +68,8 @@ class Colours(unittest.TestCase):
 
     def test_each_condition_has_its_own(self):
         p = palette(THEMES["Mocha"])
-        for condition, name in (("ready", "green"), ("printing", "mark"), ("paper", "amber"), ("ink", "amber"),
+        for condition, name in (("ready", "green"), ("printing", "busy"), ("paper", "amber"), ("ink", "amber"),
+                                ("attention", "amber"),
                                 ("cover", "amber"), ("fault", "red"), ("off", "soft")):
             self.assertEqual(art.colour_of(condition, p), p[name])
 
@@ -63,8 +77,19 @@ class Colours(unittest.TestCase):
 class Drawings(unittest.TestCase):
     def test_each_condition_is_drawn_otherwise(self):
         for theme in ("Mocha", "Paper"):
-            for size in (art.SIZE, (62, 46)):
-                self.assertEqual(len({drawn(c, theme=theme, size=size) for c in CONDITIONS}), len(CONDITIONS))
+            self.assertEqual(len({drawn(c, theme=theme) for c in CONDITIONS}), len(CONDITIONS))
+            # a small one has no room for what is in its mark: the ink's is as any other's
+            small = [c for c in CONDITIONS if c != "ink"]
+            self.assertEqual(len({drawn(c, theme=theme, size=(62, 46)) for c in small}), len(small))
+
+    def test_a_jam_is_not_drawn_as_a_missing_sheet(self):
+        """Behind, where the paper waits: as in one that is ready, and otherwise when there is none."""
+        def behind(condition):
+            data, row = drawn(condition), art.SIZE[0] * 4
+            return b"".join(data[y * row + 110 * 4:y * row + 170 * 4] for y in range(24, 50))
+        # the light around it is of the state's colour, but does not go over the sheet
+        self.assertEqual(behind("attention"), behind("ready"))
+        self.assertNotEqual(behind("paper"), behind("ready"))
 
     def test_the_sheet_comes_out(self):
         self.assertEqual(len({drawn("printing", p) for p in (0, .2, .4, .6, .95)}), 5)
