@@ -1,6 +1,8 @@
 """The window itself, on the fake module of fake/: run on Xvfb, with the program's path as argument."""
 import os, subprocess, sys, unittest
 
+import cairo
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "fake"))
 os.environ.pop("FAKE_PRINT", None)
@@ -1167,6 +1169,43 @@ class Server(Case):
         w.refresh()
         self.idle()
         self.assertEqual(self.notice(), "")
+
+
+class Buttons(unittest.TestCase):
+    def look(self, button, state):
+        """The colour near its left end then."""
+        button.set_state_flags(state, True)
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+        a = button.get_allocation()
+        surface = cairo.ImageSurface(cairo.FORMAT_RGB24, a.width, a.height)
+        cr = cairo.Context(surface)
+        cr.set_source_rgb(*program.colours()["bg"])
+        cr.paint()
+        button.draw(cr)
+        surface.flush()
+        at = a.height // 2 * surface.get_stride() + 4 * 12
+        return tuple(surface.get_data()[at:at + 3])
+
+    def test_they_look_pressed_over_any_colour(self):
+        program.dress()
+        over, down = Gtk.StateFlags.PRELIGHT, Gtk.StateFlags.PRELIGHT | Gtk.StateFlags.ACTIVE
+        settings = Gtk.Settings.get_default()
+        moves = settings.get_property("gtk-enable-animations")
+        settings.set_property("gtk-enable-animations", False)
+        self.addCleanup(settings.set_property, "gtk-enable-animations", moves)
+        for kind in ("plain", "suggested", "danger", "flat", "pill", "pill open", "choice", "choice chosen", "tile", "way"):
+            window, b = Gtk.OffscreenWindow(), Gtk.Button(width_request=120)
+            b.add(Gtk.Label(label="Open"))
+            window.get_style_context().add_class("print")
+            for name in kind.split():
+                b.get_style_context().add_class(name)
+            window.add(b)
+            window.show_all()
+            with self.subTest(kind):
+                a, c = self.look(b, over), self.look(b, down)
+                self.assertGreater(max(abs(x - y) for x, y in zip(a, c)), 15, (a, c))
+            window.destroy()
 
 
 if __name__ == "__main__":

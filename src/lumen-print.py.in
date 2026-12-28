@@ -13,6 +13,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 import lumen_print_art as art
 import lumen_printers as cups
+from lumen_busy import pressed
 from lumen_theme import theme
 
 _ = gettext.translation("@domain@", "@localedir@", fallback=True).gettext
@@ -45,39 +46,39 @@ CSS = """
   box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 7px 16px; min-height: 21px; transition: background 120ms; }
 .print button:hover { background: %(over)s; }
 .print button:active { background: %(line)s; }
-.print button:disabled, .print button:disabled label { color: alpha(%(fg)s,.4); }
+.print button:disabled, .print button:disabled label { color: mix(%(bg)s,%(fg)s,.6); }
 .print button.suggested, .print button.suggested label { color: %(on)s; }
 .print button.suggested { background: %(accent)s; font-weight: bold; }
-.print button.suggested:hover { background: %(accentover)s; }
-.print button.suggested:disabled { background: alpha(%(accent)s,.3); }
-.print button.suggested:disabled label { color: alpha(%(fg)s,.55); }
+.print button.suggested:hover { background-color: %(accentover)s; }
+.print button.suggested:disabled { background: mix(%(bg)s,%(accent)s,.3); }
+.print button.suggested:disabled label { color: mix(%(bg)s,%(fg)s,.6); }
 .print button.danger, .print button.danger label { color: %(onred)s; }
-.print button.danger, .print button.danger:hover { background: %(red)s; font-weight: bold; }
-.print button.danger:disabled { background: alpha(%(red)s,.35); }
+.print button.danger, .print button.danger:hover { background-color: %(red)s; font-weight: bold; }
+.print button.danger:disabled { background: mix(%(bg)s,%(red)s,.35); }
 .print button.round { border-radius: 18px; padding: 0; min-width: 34px; min-height: 34px; }
 .print button.flat { background: transparent; }
-.print button.flat:hover { background: %(raised)s; }
+.print button.flat:hover { background-color: %(raised)s; }
 .print button:focus { outline: 2px solid %(mark)s; outline-offset: 1px;
   -gtk-outline-radius: 11px; }
 .print button.round:focus { outline-offset: -3px; -gtk-outline-radius: 16px; }
 .print button.suggested:focus, .print button.danger:focus { outline-color: %(fg)s; }
 
 .print button.pill { background: %(card)s; border: 1px solid %(line)s; border-radius: 14px; padding: 9px 11px 10px 12px; }
-.print button.pill:hover { background: %(raised)s; }
-.print button.pill.open { background: %(tint)s; border-color: %(mark)s; }
+.print button.pill:hover { background-color: %(raised)s; }
+.print button.pill.open { background-color: %(tint)s; border-color: %(mark)s; }
 .print button.pill .hint { font-size: 92%%; }
 .print button.pill .value { font-weight: bold; }
-.print button.pill:disabled .value { color: alpha(%(fg)s,.55); }
+.print button.pill:disabled .value { color: mix(%(bg)s,%(fg)s,.6); }
 .print button.pill:focus, .print button.tile:focus { -gtk-outline-radius: 15px; }
 .print button.choice { background: transparent; padding: 6px 11px; min-height: 20px; border-radius: 9px; }
-.print button.choice:hover { background: %(raised)s; }
-.print button.choice.chosen { background: %(tint)s; }
+.print button.choice:hover { background-color: %(raised)s; }
+.print button.choice.chosen { background-color: %(tint)s; }
 .print button.choice.chosen label { font-weight: bold; }
 .print .tick { color: %(mark)s; }
 .print button.tile { padding: 10px 14px 10px 10px; }
-.print button.tile:hover { background: %(raised)s; }
+.print button.tile:hover { background-color: %(raised)s; }
 .print button.way { background: transparent; border: none; border-radius: 0; padding: 13px 16px; }
-.print button.way:hover { background: %(raised)s; }
+.print button.way:hover { background-color: %(raised)s; }
 .print button.way:hover .plate { background: %(over)s; }
 .print button.way:not(:first-child) { border-top: 1px solid %(line)s; }
 .print button.way:first-child { border-radius: 13px 13px 0 0; }
@@ -91,7 +92,7 @@ CSS = """
 .print popover, .print popover.background { background: %(menu)s; border: 1px solid %(line)s; border-radius: 14px;
   padding: 6px; box-shadow: 0 2px 7px rgba(0,0,0,.25); }
 .print popover button { background: transparent; padding: 7px 14px 7px 10px; border-radius: 9px; }
-.print popover button:hover { background: %(over)s; }
+.print popover button:hover { background-color: %(over)s; }
 .print popover separator { background: %(line)s; min-height: 1px; margin: 5px 8px; padding: 0; }
 
 .print entry { background: %(card)s; color: %(fg)s; border: 1px solid %(line)s; border-radius: 10px;
@@ -1614,7 +1615,7 @@ class Printers(Gtk.Window):
 def dress():
     """Lumen's look, for every window of the program."""
     css = Gtk.CssProvider()
-    css.load_from_data((CSS % styles(colours())).encode())
+    css.load_from_data((CSS % styles(colours()) + pressed(".print")).encode())
     Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
 
